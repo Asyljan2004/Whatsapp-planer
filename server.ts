@@ -302,17 +302,32 @@ async function syncFromGoogleSheetXlsx(params: {
       Boolean(params.forceRefresh)
     );
     const currentKzDateKey = getTodayKazakhstanDateKey();
-    const preserveManualUnloading =
-      Boolean(store.sheetSync.lastSyncedAt) &&
-      store.sheetSync.lastSyncedKzDateKey === currentKzDateKey &&
-      store.sheetSync.dateScope === targetScope;
-
     const parsed = await parseGoogleSheetXlsxBuffer(buffer, {
       existingCities: store.cities,
-      existingRows: preserveManualUnloading ? store.rows : [],
+      existingRows: [],
       dateScope: targetScope,
       separateCargoParcel: store.settings.separateCargoParcel,
     });
+    const preserveManualUnloading =
+      Boolean(store.sheetSync.lastSyncedAt) &&
+      store.sheetSync.todaySheetName === parsed.todaySheetName &&
+      store.sheetSync.dateScope === targetScope;
+
+    if (preserveManualUnloading) {
+      const prevUnloadingMap = new Map<string, number>();
+      for (const prev of store.rows) {
+        if (prev.unloadingCount > 0) {
+          prevUnloadingMap.set(
+            `${normalizeToken(prev.hubName)}||${normalizeToken(prev.route)}`,
+            prev.unloadingCount
+          );
+        }
+      }
+      for (const row of parsed.rows) {
+        const key = `${normalizeToken(row.hubName)}||${normalizeToken(row.route)}`;
+        row.unloadingCount = prevUnloadingMap.get(key) || 0;
+      }
+    }
 
     store.cities = parsed.cities;
     store.rows = parsed.rows;
@@ -328,7 +343,7 @@ async function syncFromGoogleSheetXlsx(params: {
       activeSheetName: parsed.sheetName,
       availableDateSheets: parsed.availableDateSheets,
       lastSyncedAt: new Date().toISOString(),
-      lastSyncedKzDateKey: parsed.todayDateKey,
+      lastSyncedKzDateKey: currentKzDateKey,
       totalParsedTrucks: parsed.stats.totalParsedTrucks,
       loadingTotal: parsed.stats.loadingTotal,
       waitingTotal: parsed.stats.waitingTotal,
@@ -1002,6 +1017,10 @@ async function createApp() {
         req.body?.unloadingEmoji !== undefined
           ? sanitizeText(req.body.unloadingEmoji, 8)
           : store.settings.unloadingEmoji,
+      plannedEmoji:
+        req.body?.plannedEmoji !== undefined
+          ? sanitizeText(req.body.plannedEmoji, 8)
+          : store.settings.plannedEmoji,
       showUnloadingEmojiWhenOnlyUnloading:
         req.body?.showUnloadingEmojiWhenOnlyUnloading !== undefined
           ? Boolean(req.body.showUnloadingEmojiWhenOnlyUnloading)

@@ -307,7 +307,7 @@ export function CitiesSettingsView({
             </p>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div>
               <label
                 htmlFor="emoji-loading"
@@ -348,6 +348,28 @@ export function CitiesSettingsView({
                 <option value="🔵">🔵 Синий</option>
                 <option value="🟦">🟦 Квадрат</option>
                 <option value="⏳">⏳ Часы</option>
+                <option value="">Без значка</option>
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="emoji-planned"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Запланировано
+              </label>
+              <select
+                id="emoji-planned"
+                value={settings.plannedEmoji ?? '⚪'}
+                onChange={(e) =>
+                  onUpdateSettings({ plannedEmoji: e.target.value })
+                }
+                className="w-full h-10 px-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="⚪">⚪ Серый</option>
+                <option value="🔘">🔘 Серый круг</option>
+                <option value="⚫">⚫ Тёмный</option>
                 <option value="">Без значка</option>
               </select>
             </div>

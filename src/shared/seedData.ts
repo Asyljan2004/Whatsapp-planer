@@ -382,6 +382,7 @@ export function createInitialStoreData(): PlannerStoreData {
       loadingEmoji: '🟢',
       waitingEmoji: '🔵',
       unloadingEmoji: '',
+      plannedEmoji: '⚪',
       showUnloadingEmojiWhenOnlyUnloading: true,
       includeEmptyRoutes: false,
       showTotalsFooter: false,

@@ -64,7 +64,9 @@ export function formatRouteLine(
 
   const plannedCount = row.plannedCount ?? 0;
   if (settings.includePlannedInReply && plannedCount > 0) {
-    parts.push(`${plannedCount} запланировано`);
+    const emoji = settings.plannedEmoji ?? '⚪';
+    const plannedIcon = emoji ? ` ${emoji}` : '';
+    parts.push(`${plannedCount} запланировано${plannedIcon}`);
   }
 
   if (parts.length === 0) {

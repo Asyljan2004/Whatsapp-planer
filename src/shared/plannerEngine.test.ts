@@ -234,7 +234,7 @@ test('formats today plannedCount as запланировано when enabled and 
   });
   assert.equal(
     withPlanned.reply,
-    'HUB Astana\nКрг 1 ожидают погрузку 🔵 4 запланировано\nАктобе 2 запланировано'
+    'HUB Astana\nКрг 1 ожидают погрузку 🔵 4 запланировано ⚪\nАктобе 2 запланировано ⚪'
   );
 
   const withoutPlanned = executeBotCommand('/данные Астана', astanaRows, store.cities, {

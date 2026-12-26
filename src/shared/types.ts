@@ -72,6 +72,7 @@ export interface BotFormatSettings {
   loadingEmoji: string;
   waitingEmoji: string;
   unloadingEmoji: string;
+  plannedEmoji: string;
   showUnloadingEmojiWhenOnlyUnloading: boolean;
   includeEmptyRoutes: boolean;
   showTotalsFooter: boolean;

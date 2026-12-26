@@ -360,25 +360,63 @@ test('parses today + tomorrow only, excludes tomorrow planned before 23:59, and 
   );
   assert.equal(
     replyBefore.reply,
-    'HUB Astana\nАлматы 1 грузится 🟢 1 ожидают погрузку 🔵 1 запланировано'
+    'HUB Astana\nАлматы 1 грузится 🟢 1 ожидают погрузку 🔵 1 запланировано ⚪'
   );
 
-  // At 00:00 on 26.12.2026 KZ time (after 23:59!) -> today becomes 261226, 251226 dropped!
-  const at0000 = new Date('2026-12-25T19:00:00.000Z');
-  const parsedAfter = await parseGoogleSheetXlsxBuffer(buf, {
+  // At 00:05 on 26.12.2026 KZ time (< 08:00 KZ), 251226 STILL has row 4 (planned, not green) -> 251226 stays active!
+  const at0005 = new Date('2026-12-25T19:05:00.000Z');
+  const parsedNightCarryover = await parseGoogleSheetXlsxBuffer(buf, {
     existingCities: seed.cities,
     dateScope: 'today-tomorrow',
-    now: at0000,
+    now: at0005,
+  });
+  assert.equal(parsedNightCarryover.todaySheetName, '251226');
+  assert.equal(parsedNightCarryover.tomorrowSheetName, '261226');
+  const almatyCarryover = parsedNightCarryover.rows.find(
+    (r) => r.hubName === 'HUB Astana' && r.route === 'Алматы'
+  );
+  assert.ok(almatyCarryover);
+  assert.equal(almatyCarryover.loadingCount, 1);
+  assert.equal(almatyCarryover.waitingCount, 1);
+  assert.equal(almatyCarryover.plannedCount, 1);
+
+  // At 08:00 on 26.12.2026 KZ time -> cutoff reached, switches unconditionally to 261226 even if 251226 had non-green rows!
+  const at0800 = new Date('2026-12-26T03:00:00.000Z');
+  const parsedAfterCutoff = await parseGoogleSheetXlsxBuffer(buf, {
+    existingCities: seed.cities,
+    dateScope: 'today-tomorrow',
+    now: at0800,
   });
 
-  assert.equal(parsedAfter.todaySheetName, '261226');
-  assert.equal(parsedAfter.tomorrowSheetName, null);
-  const almatyAfter = parsedAfter.rows.find(
+  assert.equal(parsedAfterCutoff.todaySheetName, '261226');
+  assert.equal(parsedAfterCutoff.tomorrowSheetName, null);
+  const almatyAfter = parsedAfterCutoff.rows.find(
     (r) => r.hubName === 'HUB Astana' && r.route === 'Алматы'
   );
   assert.ok(almatyAfter);
   assert.equal(almatyAfter.loadingCount, 0);
   assert.equal(almatyAfter.waitingCount, 1);
   assert.equal(almatyAfter.plannedCount, 1); // TomorrowCo is now TODAY's planned!
-  assert.equal(parsedAfter.stats.tomorrowPlannedExcluded, 0);
+  assert.equal(parsedAfterCutoff.stats.tomorrowPlannedExcluded, 0);
+});
+
+test('rolls over immediately before 08:00 KZ once all non-cancelled trucks on yesterday sheet turn green', async () => {
+  const buf = await buildSyntheticWorkbook();
+  const seed = createInitialStoreData();
+
+  // At 02:30 on 25.12.2026 KZ time -> yesterday is 241226 (sheet1), where the ONLY truck is ALREADY green (s="2")!
+  // So 241226 must NOT stay active — it must immediately use 251226 + 261226.
+  const at0230 = new Date('2026-12-24T21:30:00.000Z');
+  const parsed = await parseGoogleSheetXlsxBuffer(buf, {
+    existingCities: seed.cities,
+    dateScope: 'today-tomorrow',
+    now: at0230,
+  });
+
+  assert.equal(parsed.todaySheetName, '251226');
+  assert.equal(parsed.tomorrowSheetName, '261226');
+  assert.equal(
+    parsed.rows.some((r) => r.route === 'Семей'),
+    false
+  );
 });

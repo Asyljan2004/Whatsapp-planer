@@ -443,24 +443,37 @@ export function formatDateKeyHuman(dateKey: number): string {
   return `${String(day).padStart(2, '0')}.${String(month).padStart(2, '0')}.${year}`;
 }
 
+export const NIGHT_CARRYOVER_CUTOFF_HOUR_KZ = 8;
+
 /**
- * Computes Kazakhstan (UTC+5, Asia/Almaty) "today" and "tomorrow" dates.
- * Rolls over automatically right after 23:59 -> 00:00 Kazakhstan time.
+ * Computes Kazakhstan (UTC+5, Asia/Almaty) "yesterday", "today", and "tomorrow" dates
+ * plus the current KZ hour (0–23) used for the night-shift carryover window (00:00–07:59).
  */
 export function getKazakhstanTodayTomorrow(now = new Date()): {
+  yesterdayKey: number;
   todayKey: number;
   tomorrowKey: number;
+  yesterdayCode: string;
   todayCode: string;
   tomorrowCode: string;
+  yesterdayDateLabel: string;
   todayDateLabel: string;
   tomorrowDateLabel: string;
+  kzHour: number;
 } {
   const kzNow = new Date(now.getTime() + 5 * 60 * 60 * 1000);
   const y = kzNow.getUTCFullYear();
   const m = kzNow.getUTCMonth();
   const d = kzNow.getUTCDate();
+  const kzHour = kzNow.getUTCHours();
 
   const todayKey = y * 10000 + (m + 1) * 100 + d;
+
+  const kzYesterday = new Date(Date.UTC(y, m, d - 1));
+  const yesterdayKey =
+    kzYesterday.getUTCFullYear() * 10000 +
+    (kzYesterday.getUTCMonth() + 1) * 100 +
+    kzYesterday.getUTCDate();
 
   const kzTomorrow = new Date(Date.UTC(y, m, d + 1));
   const tomorrowKey =
@@ -469,12 +482,16 @@ export function getKazakhstanTodayTomorrow(now = new Date()): {
     kzTomorrow.getUTCDate();
 
   return {
+    yesterdayKey,
     todayKey,
     tomorrowKey,
+    yesterdayCode: formatDateKeyToDDMMYY(yesterdayKey),
     todayCode: formatDateKeyToDDMMYY(todayKey),
     tomorrowCode: formatDateKeyToDDMMYY(tomorrowKey),
+    yesterdayDateLabel: formatDateKeyHuman(yesterdayKey),
     todayDateLabel: formatDateKeyHuman(todayKey),
     tomorrowDateLabel: formatDateKeyHuman(tomorrowKey),
+    kzHour,
   };
 }
 
@@ -483,18 +500,23 @@ export function getTodayKazakhstanDateKey(now = new Date()): number {
 }
 
 export interface TodayTomorrowResolution {
+  yesterdayKey: number;
   todayKey: number;
   tomorrowKey: number;
+  yesterdayDateLabel: string;
   todayDateLabel: string;
   tomorrowDateLabel: string;
+  yesterdaySheetName: string | null;
   todaySheetName: string | null;
   tomorrowSheetName: string | null;
+  isNightCarryoverWindow: boolean;
   availableDateSheets: string[];
 }
 
 /**
- * Strictly resolves ONLY today's and tomorrow's DDMMYY sheets (e.g. 261226 = 26.12.2026).
- * Past days and days beyond tomorrow are excluded.
+ * Resolves calendar yesterday/today/tomorrow DDMMYY sheets (e.g. 261226 = 26.12.2026).
+ * Between 00:00 and 07:59 KZ, yesterday's sheet may remain active if it still has
+ * non-green trucks; starting at 08:00 KZ, only today and tomorrow are used.
  */
 export function resolveTodayTomorrowSheets(
   sheetNames: string[],
@@ -506,10 +528,13 @@ export function resolveTodayTomorrowSheets(
     .filter((item): item is { name: string; key: number } => item.key !== null)
     .sort((a, b) => b.key - a.key);
 
+  const exactYesterday =
+    dateSheets.find((d) => d.key === kz.yesterdayKey) || null;
   const exactToday = dateSheets.find((d) => d.key === kz.todayKey) || null;
   const exactTomorrow =
     dateSheets.find((d) => d.key === kz.tomorrowKey) || null;
 
+  const yesterdaySheetName = exactYesterday ? exactYesterday.name : null;
   let todaySheetName = exactToday ? exactToday.name : null;
   const tomorrowSheetName = exactTomorrow ? exactTomorrow.name : null;
 
@@ -524,12 +549,16 @@ export function resolveTodayTomorrowSheets(
   if (tomorrowSheetName) availableDateSheets.push(tomorrowSheetName);
 
   return {
+    yesterdayKey: kz.yesterdayKey,
     todayKey: kz.todayKey,
     tomorrowKey: kz.tomorrowKey,
+    yesterdayDateLabel: kz.yesterdayDateLabel,
     todayDateLabel: kz.todayDateLabel,
     tomorrowDateLabel: kz.tomorrowDateLabel,
+    yesterdaySheetName,
     todaySheetName,
     tomorrowSheetName,
+    isNightCarryoverWindow: kz.kzHour < NIGHT_CARRYOVER_CUTOFF_HOUR_KZ,
     availableDateSheets,
   };
 }
@@ -706,6 +735,63 @@ export interface ParsedXlsxPlannerResult {
   };
 }
 
+function sheetHasUnfinishedNonGreenTrucks(
+  sheetXml: string,
+  sharedStrings: string[],
+  xfFills: (string | null)[]
+): boolean {
+  if (!sheetXml) return false;
+  const rawRows = parseWorksheetRows(sheetXml, sharedStrings, xfFills);
+
+  let routeCol = 'B';
+  let carrierCol = 'G';
+  let vehicleCol = 'H';
+  let driverCol = 'I';
+
+  const headerRow = rawRows.find((r) => r.rowNumber === 1) || rawRows[0];
+  if (headerRow) {
+    for (const [col, text] of Object.entries(headerRow.values)) {
+      const norm = normalizeToken(text);
+      if (norm.includes('маршрут')) routeCol = col;
+      else if (norm.includes('перевозчик')) carrierCol = col;
+      else if (
+        norm.includes('автомобил') ||
+        norm === 'авто' ||
+        norm === 'транспорт'
+      ) {
+        vehicleCol = col;
+      } else if (norm.includes('водител')) driverCol = col;
+    }
+  }
+
+  for (const row of rawRows) {
+    if (row.rowNumber === 1) continue;
+    const colA = row.values['A'] || '';
+    const colAFill = (row.fills['A'] || '').toUpperCase();
+    const isYellowSection =
+      colAFill.endsWith('FFFF00') || /^Первая\s+точка\s*[:：]/i.test(colA);
+    if (isYellowSection && colA) continue;
+
+    const routeRaw = row.values[routeCol] || '';
+    if (!routeRaw) continue;
+
+    const carrier = row.values[carrierCol] || '';
+    const vehicle = row.values[vehicleCol] || '';
+    const driver = row.values[driverCol] || '';
+
+    const evaluated = evaluateTruckRowColor(
+      [row.fills[carrierCol], row.fills[vehicleCol], row.fills[driverCol]],
+      [carrier, vehicle, driver]
+    );
+
+    if (evaluated.status === 'waiting' || evaluated.status === 'planned') {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export async function parseGoogleSheetXlsxBuffer(
   buffer: ArrayBuffer | Buffer,
   options: {
@@ -751,25 +837,70 @@ export async function parseGoogleSheetXlsxBuffer(
   const resolved = resolveTodayTomorrowSheets(sheetNames, options.now);
   const dateScope: DateScopeMode = options.dateScope || 'today-tomorrow';
 
+  const [sstXml, stylesXml] = await Promise.all([
+    zip.file('xl/sharedStrings.xml')?.async('string') ?? Promise.resolve(''),
+    zip.file('xl/styles.xml')?.async('string') ?? Promise.resolve(''),
+  ]);
+  const sharedStrings = sstXml ? parseSharedStrings(sstXml) : [];
+  const xfFills = stylesXml ? parseStylesFillMap(stylesXml) : [];
+
+  // Night-shift rule: between 00:00 and 07:59 KZ, keep yesterday's sheet active
+  // as long as it still has trucks that are not green yet (waiting or planned).
+  // Once all non-cancelled trucks turn green OR at 08:00 KZ, switch to calendar today.
+  let activeTodaySheetName = resolved.todaySheetName;
+  let activeTomorrowSheetName = resolved.tomorrowSheetName;
+  let activeTodayDateLabel = resolved.todayDateLabel;
+  let activeTomorrowDateLabel = resolved.tomorrowDateLabel;
+  let activeTodayDateKey = resolved.todayKey;
+
+  const preloadedSheetXml = new Map<string, string>();
+
+  if (
+    resolved.isNightCarryoverWindow &&
+    resolved.yesterdaySheetName &&
+    sheetTargetMap.has(resolved.yesterdaySheetName)
+  ) {
+    const yesterdayXml =
+      (await zip
+        .file(sheetTargetMap.get(resolved.yesterdaySheetName)!)
+        ?.async('string')) ?? '';
+    preloadedSheetXml.set(resolved.yesterdaySheetName, yesterdayXml);
+
+    if (sheetHasUnfinishedNonGreenTrucks(yesterdayXml, sharedStrings, xfFills)) {
+      activeTodaySheetName = resolved.yesterdaySheetName;
+      activeTodayDateLabel = resolved.yesterdayDateLabel;
+      activeTodayDateKey = resolved.yesterdayKey;
+      activeTomorrowSheetName =
+        resolved.todaySheetName !== resolved.yesterdaySheetName
+          ? resolved.todaySheetName
+          : null;
+      activeTomorrowDateLabel = resolved.todayDateLabel;
+    }
+  }
+
+  const activeAvailableSheets: string[] = [];
+  if (activeTodaySheetName) activeAvailableSheets.push(activeTodaySheetName);
+  if (activeTomorrowSheetName) activeAvailableSheets.push(activeTomorrowSheetName);
+
   const sheetsToRead: { sheetName: string; dayBucket: 'today' | 'tomorrow' }[] =
     [];
   if (
     (dateScope === 'today-tomorrow' || dateScope === 'today') &&
-    resolved.todaySheetName &&
-    sheetTargetMap.has(resolved.todaySheetName)
+    activeTodaySheetName &&
+    sheetTargetMap.has(activeTodaySheetName)
   ) {
     sheetsToRead.push({
-      sheetName: resolved.todaySheetName,
+      sheetName: activeTodaySheetName,
       dayBucket: 'today',
     });
   }
   if (
     (dateScope === 'today-tomorrow' || dateScope === 'tomorrow') &&
-    resolved.tomorrowSheetName &&
-    sheetTargetMap.has(resolved.tomorrowSheetName)
+    activeTomorrowSheetName &&
+    sheetTargetMap.has(activeTomorrowSheetName)
   ) {
     sheetsToRead.push({
-      sheetName: resolved.tomorrowSheetName,
+      sheetName: activeTomorrowSheetName,
       dayBucket: 'tomorrow',
     });
   }
@@ -777,23 +908,21 @@ export async function parseGoogleSheetXlsxBuffer(
   if (sheetsToRead.length === 0) {
     throw new Error(
       dateScope === 'tomorrow'
-        ? `Лист на завтра (${resolved.tomorrowDateLabel}) ещё не создан в Google Таблице.`
-        : `В таблице не найдены листы за сегодня (${resolved.todayDateLabel}) или завтра (${resolved.tomorrowDateLabel}).`
+        ? `Лист на завтра (${activeTomorrowDateLabel}) ещё не создан в Google Таблице.`
+        : `В таблице не найдены листы за сегодня (${activeTodayDateLabel}) или завтра (${activeTomorrowDateLabel}).`
     );
   }
 
-  const [sstXml, stylesXml, ...sheetXmlList] = await Promise.all([
-    zip.file('xl/sharedStrings.xml')?.async('string') ?? Promise.resolve(''),
-    zip.file('xl/styles.xml')?.async('string') ?? Promise.resolve(''),
-    ...sheetsToRead.map(
-      (item) =>
-        zip.file(sheetTargetMap.get(item.sheetName)!)?.async('string') ??
-        Promise.resolve('')
-    ),
-  ]);
-
-  const sharedStrings = sstXml ? parseSharedStrings(sstXml) : [];
-  const xfFills = stylesXml ? parseStylesFillMap(stylesXml) : [];
+  const sheetXmlList = await Promise.all(
+    sheetsToRead.map(async (item) => {
+      const cached = preloadedSheetXml.get(item.sheetName);
+      if (cached !== undefined) return cached;
+      return (
+        (await zip.file(sheetTargetMap.get(item.sheetName)!)?.async('string')) ??
+        ''
+      );
+    })
+  );
 
   const workingCities: CityConfig[] = options.existingCities.map((c) => ({
     ...c,
@@ -998,12 +1127,12 @@ export async function parseGoogleSheetXlsxBuffer(
   return {
     dateScope,
     sheetName: activeSheetLabel,
-    todaySheetName: resolved.todaySheetName,
-    tomorrowSheetName: resolved.tomorrowSheetName,
-    todayDateLabel: resolved.todayDateLabel,
-    tomorrowDateLabel: resolved.tomorrowDateLabel,
-    todayDateKey: resolved.todayKey,
-    availableDateSheets: resolved.availableDateSheets,
+    todaySheetName: activeTodaySheetName,
+    tomorrowSheetName: activeTomorrowSheetName,
+    todayDateLabel: activeTodayDateLabel,
+    tomorrowDateLabel: activeTomorrowDateLabel,
+    todayDateKey: activeTodayDateKey,
+    availableDateSheets: activeAvailableSheets,
     cities: workingCities,
     rows: aggregatedRows,
     trucks,
