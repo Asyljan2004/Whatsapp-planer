@@ -1607,10 +1607,10 @@ async function createApp() {
     if (apiKey) headers['apikey'] = apiKey;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15_000);
+    const timer = setTimeout(() => controller.abort(), 20_000);
     try {
-      // 1. Ensure instance exists (ignore if already created)
-      await fetch(`${baseUrl}/instance/create`, {
+      // 1. Ensure instance exists; Evolution API v2 may already return pairingCode here
+      const createRes = await fetch(`${baseUrl}/instance/create`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1620,7 +1620,23 @@ async function createApp() {
           number: digits,
         }),
         signal: controller.signal,
-      }).catch(() => {});
+      }).catch(() => null);
+
+      if (createRes && createRes.ok) {
+        const createData = await createRes.json().catch(() => ({}));
+        const createdParsed = parseEvolutionConnectResponse(createData);
+        if (createdParsed.connected || createdParsed.pairingCode) {
+          res.json({
+            ok: true,
+            connected: createdParsed.connected,
+            pairingCode: createdParsed.pairingCode,
+            phone: digits,
+            instance: instanceName,
+          });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
 
       // 2. Request 8-digit pairing code for the phone number
       const connectRes = await fetch(
