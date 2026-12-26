@@ -1608,9 +1608,43 @@ async function createApp() {
     if (apiKey) headers['apikey'] = apiKey;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20_000);
+    const timer = setTimeout(() => controller.abort(), 25_000);
     try {
-      // 1. Ensure instance exists; Evolution API v2 may already return pairingCode here
+      // 0. Check if already connected; if stuck in close/connecting, recreate cleanly for the requested number
+      const stateRes = await fetch(
+        `${baseUrl}/instance/connectionState/${encodeURIComponent(instanceName)}`,
+        { headers, signal: controller.signal }
+      ).catch(() => null);
+
+      if (stateRes && stateRes.ok) {
+        const stateData = (await stateRes.json().catch(() => ({}))) as Record<
+          string,
+          unknown
+        >;
+        const stateVal = sanitizeText(
+          (stateData.instance as Record<string, unknown> | undefined)?.state ??
+            stateData.state,
+          30
+        ).toLowerCase();
+        if (stateVal === 'open') {
+          res.json({
+            ok: true,
+            connected: true,
+            pairingCode: null,
+            phone: digits,
+            instance: instanceName,
+          });
+          return;
+        }
+        // Reset stale/connecting instance so Evolution API generates a fresh pairing code for any new number
+        await fetch(
+          `${baseUrl}/instance/delete/${encodeURIComponent(instanceName)}`,
+          { method: 'DELETE', headers, signal: controller.signal }
+        ).catch(() => null);
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+
+      // 1. Create fresh instance; Evolution API v2 returns pairingCode directly here
       const createRes = await fetch(`${baseUrl}/instance/create`, {
         method: 'POST',
         headers,
