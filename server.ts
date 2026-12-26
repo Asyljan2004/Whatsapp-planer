@@ -19,6 +19,15 @@ import {
   getTodayKazakhstanDateKey,
   parseGoogleSheetXlsxBuffer,
 } from './src/shared/xlsxPlannerParser.ts';
+import {
+  createMessageDeduplicator,
+  isAllowedWahaBaseUrl,
+  parseMetaWebhookPayload,
+  parsePhoneAutoResponderPayload,
+  parseWahaOrEvolutionPayload,
+  shouldHandleWhatsAppMessage,
+  verifyMetaSignature,
+} from './src/shared/whatsappWebhook.ts';
 import type {
   BotFormatSettings,
   CityConfig,
@@ -432,29 +441,120 @@ async function runCommandWithOptionalDate(command: string, autoRefresh: boolean)
   return executeBotCommand(command, store.rows, store.cities, store.settings);
 }
 
-async function sendMetaWhatsAppReply(to: string, body: string): Promise<boolean> {
+interface RawBodyRequest extends express.Request {
+  rawBody?: Buffer;
+}
+
+const webhookDeduplicator = createMessageDeduplicator(500);
+
+function verifyOptionalWebhookSecret(req: express.Request): boolean {
+  const expected = process.env.WHATSAPP_WEBHOOK_SECRET?.trim();
+  if (!expected) return true;
+  const headerSecret = sanitizeText(req.header('x-webhook-secret'), 200);
+  const querySecret = sanitizeText(req.query.secret, 200);
+  const provided = headerSecret || querySecret;
+  if (!provided) return false;
+  return timingSafeCompare(provided, expected);
+}
+
+async function sendMetaWhatsAppReply(
+  to: string,
+  body: string,
+  incomingMessageId?: string
+): Promise<boolean> {
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
   if (!accessToken || !phoneNumberId) return false;
   if (!/^\d{5,20}$/.test(phoneNumberId)) return false;
 
-  const res = await fetch(
-    `https://graph.facebook.com/v21.0/${phoneNumberId}/messages`,
-    {
+  const endpoint = `https://graph.facebook.com/v22.0/${phoneNumberId}/messages`;
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Mark incoming message as read (best effort, non-blocking)
+  if (incomingMessageId) {
+    fetch(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         messaging_product: 'whatsapp',
-        to,
-        type: 'text',
-        text: { body },
+        status: 'read',
+        message_id: incomingMessageId,
       }),
-    }
-  );
+    }).catch(() => {});
+  }
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'text',
+      text: { preview_url: false, body },
+    }),
+  });
   return res.ok;
+}
+
+async function sendWahaOrEvolutionReply(
+  provider: 'waha' | 'evolution',
+  chatId: string,
+  text: string,
+  session: string
+): Promise<boolean> {
+  const rawBaseUrl =
+    provider === 'evolution'
+      ? process.env.EVOLUTION_API_URL?.trim() || process.env.WAHA_API_URL?.trim()
+      : process.env.WAHA_API_URL?.trim() || process.env.EVOLUTION_API_URL?.trim();
+  if (!rawBaseUrl) return false;
+  const baseUrl = isAllowedWahaBaseUrl(rawBaseUrl);
+  if (!baseUrl) return false;
+
+  const apiKey =
+    provider === 'evolution'
+      ? process.env.EVOLUTION_API_KEY?.trim() || process.env.WAHA_API_KEY?.trim()
+      : process.env.WAHA_API_KEY?.trim() || process.env.EVOLUTION_API_KEY?.trim();
+  const targetSession =
+    session ||
+    (provider === 'evolution'
+      ? process.env.EVOLUTION_INSTANCE?.trim() || 'planner'
+      : process.env.WAHA_SESSION?.trim() || 'default');
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers['X-Api-Key'] = apiKey;
+    headers['apikey'] = apiKey;
+  }
+
+  const url =
+    provider === 'evolution'
+      ? `${baseUrl}/message/sendText/${encodeURIComponent(targetSession)}`
+      : `${baseUrl}/api/sendText`;
+
+  const payload =
+    provider === 'evolution'
+      ? { number: chatId, text, delay: 400 }
+      : { chatId, text, session: targetSession };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function sendGreenApiReply(chatId: string, message: string): Promise<boolean> {
@@ -487,9 +587,19 @@ function getPublicState(req: express.Request) {
     logs: store.logs,
     webhookInfo: {
       appUrl,
+      evolutionConfigured: Boolean(
+        process.env.EVOLUTION_API_URL &&
+          isAllowedWahaBaseUrl(process.env.EVOLUTION_API_URL)
+      ),
       metaConfigured: Boolean(
         process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
       ),
+      metaVerifyTokenConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN?.trim()),
+      metaAppSecretConfigured: Boolean(process.env.WHATSAPP_APP_SECRET?.trim()),
+      wahaConfigured: Boolean(
+        process.env.WAHA_API_URL && isAllowedWahaBaseUrl(process.env.WAHA_API_URL)
+      ),
+      webhookSecretProtected: Boolean(process.env.WHATSAPP_WEBHOOK_SECRET?.trim()),
       greenApiConfigured: Boolean(
         process.env.GREEN_API_ID_INSTANCE && process.env.GREEN_API_TOKEN
       ),
@@ -501,7 +611,15 @@ function getPublicState(req: express.Request) {
 async function createApp() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '512kb' }));
+  app.use(
+    express.json({
+      limit: '512kb',
+      verify: (req, _res, buf) => {
+        (req as RawBodyRequest).rawBody = Buffer.from(buf);
+      },
+    })
+  );
+  app.use(express.urlencoded({ extended: false, limit: '256kb' }));
 
   // Full state endpoint (awaits sync on first boot or after 23:59 KZ midnight rollover)
   app.get('/api/state', async (req, res) => {
@@ -1005,43 +1123,56 @@ async function createApp() {
     const expected = process.env.WHATSAPP_VERIFY_TOKEN?.trim();
 
     if (mode === 'subscribe' && expected && timingSafeCompare(token, expected)) {
-      res.status(200).send(challenge);
+      res.status(200).type('text/plain').send(challenge);
       return;
     }
-    res.status(403).send('Verification failed');
+    res.status(403).type('text/plain').send('Verification failed');
   });
 
-  // Meta WhatsApp Cloud API Incoming Message Webhook (POST)
+  // Meta WhatsApp Cloud API Incoming Message Webhook (POST) — 0 ₽ forever for incoming service replies
   app.post('/api/whatsapp/webhook', async (req, res) => {
     try {
-      const entry = req.body?.entry?.[0];
-      const change = entry?.changes?.[0]?.value;
-      const message = change?.messages?.[0];
-      const textBody = sanitizeText(
-        message?.text?.body ?? req.body?.text ?? req.body?.command,
-        200
-      );
-      const from = sanitizeText(
-        message?.from ?? req.body?.from ?? 'WhatsApp-тест',
-        60
-      );
+      const appSecret = process.env.WHATSAPP_APP_SECRET?.trim();
+      if (appSecret) {
+        const rawBody =
+          (req as RawBodyRequest).rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}));
+        const signature = req.header('x-hub-signature-256');
+        if (!verifyMetaSignature(rawBody, signature, appSecret)) {
+          res.status(401).json({ error: 'Неверная подпись X-Hub-Signature-256.' });
+          return;
+        }
+      }
 
-      if (!textBody) {
-        res.status(200).json({ ok: true, ignored: true });
+      const parsed = parseMetaWebhookPayload(req.body);
+      if (parsed.kind === 'status') {
+        res.status(200).json({ ok: true, ignored: 'status' });
+        return;
+      }
+      if (parsed.kind === 'ignored') {
+        res.status(200).json({ ok: true, ignored: parsed.reason });
         return;
       }
 
-      const result = await runCommandWithOptionalDate(textBody, true);
+      if (parsed.messageId && !webhookDeduplicator.markIfNew(`meta:${parsed.messageId}`)) {
+        res.status(200).json({ ok: true, deduplicated: true });
+        return;
+      }
+
+      const result = await runCommandWithOptionalDate(parsed.text, true);
 
       let sentToWhatsApp = false;
-      if (message?.from && process.env.WHATSAPP_ACCESS_TOKEN) {
-        sentToWhatsApp = await sendMetaWhatsAppReply(message.from, result.reply);
+      if (parsed.from && process.env.WHATSAPP_ACCESS_TOKEN) {
+        sentToWhatsApp = await sendMetaWhatsAppReply(
+          parsed.from,
+          result.reply,
+          parsed.messageId
+        );
       }
 
       appendLog({
         source: 'meta-webhook',
-        sender: from,
-        command: textBody,
+        sender: parsed.senderName || parsed.from || 'WhatsApp',
+        command: parsed.text,
         matchedCities: result.matchedCityNames,
         replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
         status: result.status,
@@ -1060,9 +1191,139 @@ async function createApp() {
     }
   });
 
+  // Forever-Free Unlimited Evolution API v2 & WAHA Webhook (POST) — no Meta API, works in groups
+  const handleEvolutionOrWahaWebhook: express.RequestHandler = async (req, res) => {
+    try {
+      if (!verifyOptionalWebhookSecret(req)) {
+        res.status(401).json({ error: 'Неверный WHATSAPP_WEBHOOK_SECRET.' });
+        return;
+      }
+
+      const parsed = parseWahaOrEvolutionPayload(req.body);
+      if (parsed.kind === 'ignored') {
+        res.status(200).json({ ok: true, ignored: parsed.reason });
+        return;
+      }
+
+      if (!shouldHandleWhatsAppMessage(parsed.text, parsed.fromMe, parsed.isGroup)) {
+        res.status(200).json({ ok: true, ignored: 'not-a-command' });
+        return;
+      }
+
+      if (
+        parsed.messageId &&
+        !webhookDeduplicator.markIfNew(`${parsed.provider}:${parsed.messageId}`)
+      ) {
+        res.status(200).json({ ok: true, deduplicated: true });
+        return;
+      }
+
+      const result = await runCommandWithOptionalDate(parsed.text, true);
+
+      let sentToWhatsApp = false;
+      const hasTargetApi =
+        parsed.provider === 'evolution'
+          ? Boolean(process.env.EVOLUTION_API_URL || process.env.WAHA_API_URL)
+          : Boolean(process.env.WAHA_API_URL || process.env.EVOLUTION_API_URL);
+      if (parsed.chatId && hasTargetApi) {
+        sentToWhatsApp = await sendWahaOrEvolutionReply(
+          parsed.provider,
+          parsed.chatId,
+          result.reply,
+          parsed.session
+        );
+      }
+
+      appendLog({
+        source: 'waha-webhook',
+        sender: parsed.isGroup ? `${parsed.senderName} (группа)` : parsed.senderName,
+        command: parsed.text,
+        matchedCities: result.matchedCityNames,
+        replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+        status: result.status,
+      });
+
+      res.status(200).json({
+        ok: true,
+        provider: parsed.provider,
+        sentToWhatsApp,
+        reply: result.reply,
+        status: result.status,
+        logs: store.logs,
+      });
+    } catch (err) {
+      console.error('Evolution/WAHA webhook error:', err);
+      res.status(500).json({ error: 'Ошибка обработки вебхука Evolution API.' });
+    }
+  };
+
+  app.post('/api/whatsapp/evolution', handleEvolutionOrWahaWebhook);
+  app.post('/api/whatsapp/waha', handleEvolutionOrWahaWebhook);
+
+  // Zero-PC, Zero-VPS Phone AutoResponder Webhook (AutoResponder for WA & WhatsAuto) — 0 ₽ forever, unlimited groups
+  app.post('/api/whatsapp/autoresponder', async (req, res) => {
+    try {
+      if (!verifyOptionalWebhookSecret(req)) {
+        res.status(401).json({ error: 'Неверный WHATSAPP_WEBHOOK_SECRET.' });
+        return;
+      }
+
+      const parsed = parsePhoneAutoResponderPayload(req.body);
+      if (parsed.kind === 'ignored') {
+        res.status(200).json({ replies: [], reply: '' });
+        return;
+      }
+
+      // In group chats, reply strictly to bot commands (ignore normal chatter silently)
+      if (
+        !parsed.isTestMessage &&
+        !shouldHandleWhatsAppMessage(parsed.text, false, parsed.isGroup)
+      ) {
+        res.status(200).json({ replies: [], reply: '' });
+        return;
+      }
+
+      const result = await runCommandWithOptionalDate(parsed.text, true);
+
+      appendLog({
+        source: 'phone-webhook',
+        sender: parsed.isGroup ? `${parsed.senderName} (группа)` : parsed.senderName,
+        command: parsed.text,
+        matchedCities: result.matchedCityNames,
+        replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+        status: result.status,
+      });
+
+      // Return compatible payload for both AutoResponder for WA (replies[]) and WhatsAuto (reply)
+      res.status(200).json({
+        replies: [{ message: result.reply }],
+        reply: result.reply,
+      });
+    } catch (err) {
+      console.error('Phone AutoResponder webhook error:', err);
+      res.status(500).json({ replies: [], reply: '' });
+    }
+  });
+
+  // Plain-text GET endpoint for MacroDroid / iOS Shortcuts / quick phone checks
+  app.get('/api/whatsapp/plain', async (req, res) => {
+    if (!verifyOptionalWebhookSecret(req)) {
+      res.status(401).type('text/plain').send('Unauthorized');
+      return;
+    }
+    const q = sanitizeText(req.query.q, 200) || '/данные';
+    const result = await runCommandWithOptionalDate(q, true);
+    res.status(200).type('text/plain; charset=utf-8').send(result.reply);
+  });
+
   // Green-API Free Developer Tier Incoming Webhook (POST)
   app.post('/api/whatsapp/green-api', async (req, res) => {
     try {
+      if (!verifyOptionalWebhookSecret(req)) {
+        res.status(401).json({ error: 'Неверный WHATSAPP_WEBHOOK_SECRET.' });
+        return;
+      }
+
       const chatId = sanitizeText(
         req.body?.senderData?.chatId ?? req.body?.chatId ?? 'GreenAPI-тест',
         80
@@ -1080,6 +1341,12 @@ async function createApp() {
 
       if (!textBody) {
         res.status(200).json({ ok: true, ignored: true });
+        return;
+      }
+
+      const isGroup = chatId.endsWith('@g.us');
+      if (isGroup && !shouldHandleWhatsAppMessage(textBody, false, true)) {
+        res.status(200).json({ ok: true, ignored: 'not-a-command' });
         return;
       }
 
@@ -1113,6 +1380,194 @@ async function createApp() {
     } catch (err) {
       console.error('Green-API webhook error:', err);
       res.status(500).json({ error: 'Ошибка обработки вебхука Green-API.' });
+    }
+  });
+
+  // Safe local webhook self-test endpoint for the dashboard UI (never bypasses production HMAC on real webhooks)
+  app.post('/api/whatsapp/test', async (req, res) => {
+    try {
+      const target = sanitizeText(req.body?.target, 30);
+      const command = sanitizeText(req.body?.command, 200) || '/данные Астана';
+
+      if (target === 'evolution' || target === 'waha') {
+        const parsed = parseWahaOrEvolutionPayload(
+          target === 'evolution'
+            ? {
+                event: 'MESSAGES_UPSERT',
+                instance: process.env.EVOLUTION_INSTANCE?.trim() || 'planner',
+                data: {
+                  key: {
+                    id: `test-evo-${Date.now()}`,
+                    remoteJid: '120363000000@g.us',
+                    fromMe: false,
+                  },
+                  pushName: 'Виталий (тест Evolution)',
+                  message: { conversation: command },
+                },
+              }
+            : {
+                event: 'message',
+                session: 'default',
+                payload: {
+                  id: `test-waha-${Date.now()}`,
+                  from: '120363000000@g.us',
+                  body: command,
+                  fromMe: false,
+                  _data: { notifyName: 'Виталий (тест)' },
+                },
+              }
+        );
+        if (parsed.kind !== 'message') {
+          res.status(400).json({ error: 'Некорректная тестовая команда.' });
+          return;
+        }
+        if (!shouldHandleWhatsAppMessage(parsed.text, parsed.fromMe, parsed.isGroup)) {
+          res.json({
+            ok: true,
+            sentToWhatsApp: false,
+            reply:
+              'В групповых чатах бот отвечает только на команды (/данные, /данные Астана, /города, /помощь), чтобы не мешать обычной переписке.',
+            status: 'help',
+            logs: store.logs,
+          });
+          return;
+        }
+        const result = await runCommandWithOptionalDate(parsed.text, true);
+        appendLog({
+          source: 'waha-webhook',
+          sender: `${parsed.senderName} (группа)`,
+          command: parsed.text,
+          matchedCities: result.matchedCityNames,
+          replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+          status: result.status,
+        });
+        res.json({
+          ok: true,
+          sentToWhatsApp: false,
+          reply: result.reply,
+          status: result.status,
+          logs: store.logs,
+        });
+        return;
+      }
+
+      if (target === 'phone') {
+        const parsed = parsePhoneAutoResponderPayload({
+          query: {
+            sender: 'Диспетчерская КЗ',
+            groupParticipant: 'Виталий (тест)',
+            message: command,
+            isGroup: true,
+            isTestMessage: false,
+          },
+          appPackageName: 'com.whatsapp',
+        });
+        if (parsed.kind !== 'message') {
+          res.status(400).json({ error: 'Некорректная тестовая команда.' });
+          return;
+        }
+        if (!shouldHandleWhatsAppMessage(parsed.text, false, parsed.isGroup)) {
+          res.json({
+            ok: true,
+            sentToWhatsApp: false,
+            reply:
+              'В групповых чатах автоответчик молчит на обычные сообщения и отвечает только на команды (/данные, /данные Астана, /города, /помощь).',
+            status: 'help',
+            logs: store.logs,
+          });
+          return;
+        }
+        const result = await runCommandWithOptionalDate(parsed.text, true);
+        appendLog({
+          source: 'phone-webhook',
+          sender: `${parsed.senderName} (группа)`,
+          command: parsed.text,
+          matchedCities: result.matchedCityNames,
+          replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+          status: result.status,
+        });
+        res.json({
+          ok: true,
+          sentToWhatsApp: false,
+          reply: result.reply,
+          status: result.status,
+          logs: store.logs,
+        });
+        return;
+      }
+
+      if (target === 'meta') {
+        const parsed = parseMetaWebhookPayload({
+          object: 'whatsapp_business_account',
+          entry: [
+            {
+              changes: [
+                {
+                  value: {
+                    contacts: [{ profile: { name: 'Виталий (тест Meta)' } }],
+                    messages: [
+                      {
+                        id: `test-meta-${Date.now()}`,
+                        from: '77010000000',
+                        type: 'text',
+                        text: { body: command },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        if (parsed.kind !== 'message') {
+          res.status(400).json({ error: 'Некорректная тестовая команда.' });
+          return;
+        }
+        const result = await runCommandWithOptionalDate(parsed.text, true);
+        appendLog({
+          source: 'meta-webhook',
+          sender: parsed.senderName,
+          command: parsed.text,
+          matchedCities: result.matchedCityNames,
+          replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+          status: result.status,
+        });
+        res.json({
+          ok: true,
+          sentToWhatsApp: false,
+          reply: result.reply,
+          status: result.status,
+          logs: store.logs,
+        });
+        return;
+      }
+
+      if (target === 'green-api') {
+        const result = await runCommandWithOptionalDate(command, true);
+        appendLog({
+          source: 'green-api',
+          sender: 'Виталий (тест Green-API)',
+          command,
+          matchedCities: result.matchedCityNames,
+          replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+          status: result.status,
+        });
+        res.json({
+          ok: true,
+          sentToWhatsApp: false,
+          reply: result.reply,
+          status: result.status,
+          logs: store.logs,
+        });
+        return;
+      }
+
+      res
+        .status(400)
+        .json({ error: 'Укажите target: evolution, phone, green-api или meta.' });
+    } catch (err) {
+      console.error('Webhook self-test error:', err);
+      res.status(500).json({ error: 'Ошибка проверки вебхука.' });
     }
   });
 

@@ -15,6 +15,7 @@ import {
   updatePlannerRow,
   updateSettings,
   type WebhookInfo,
+  type WebhookTestTarget,
 } from './api/client';
 import { AddRowModal } from './components/AddRowModal';
 import { CitiesSettingsView } from './components/CitiesSettingsView';
@@ -95,7 +96,12 @@ export default function App() {
   const [logs, setLogs] = useState<WebhookLogEntry[]>([]);
   const [webhookInfo, setWebhookInfo] = useState<WebhookInfo>({
     appUrl: '',
+    evolutionConfigured: false,
     metaConfigured: false,
+    metaVerifyTokenConfigured: false,
+    metaAppSecretConfigured: false,
+    wahaConfigured: false,
+    webhookSecretProtected: false,
     greenApiConfigured: false,
     botSecretProtected: false,
   });
@@ -381,10 +387,10 @@ export default function App() {
   };
 
   const handleTestWebhook = async (
-    endpoint: '/api/whatsapp/webhook' | '/api/whatsapp/green-api',
+    target: WebhookTestTarget,
     command: string
   ) => {
-    const res = await testWebhookEndpoint(endpoint, command);
+    const res = await testWebhookEndpoint(target, command);
     setLogs(res.logs);
     return res;
   };

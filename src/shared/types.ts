@@ -83,7 +83,13 @@ export interface BotFormatSettings {
 export interface WebhookLogEntry {
   id: string;
   timestamp: string;
-  source: 'simulator' | 'meta-webhook' | 'green-api' | 'free-bot-api';
+  source:
+    | 'simulator'
+    | 'phone-webhook'
+    | 'green-api'
+    | 'meta-webhook'
+    | 'waha-webhook'
+    | 'free-bot-api';
   sender: string;
   command: string;
   matchedCities: string[];

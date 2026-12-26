@@ -11,10 +11,17 @@ import type {
 
 export interface WebhookInfo {
   appUrl: string;
+  evolutionConfigured: boolean;
   metaConfigured: boolean;
+  metaVerifyTokenConfigured: boolean;
+  metaAppSecretConfigured: boolean;
+  wahaConfigured: boolean;
+  webhookSecretProtected: boolean;
   greenApiConfigured: boolean;
   botSecretProtected: boolean;
 }
+
+export type WebhookTestTarget = 'evolution' | 'phone' | 'waha' | 'green-api' | 'meta';
 
 export interface AppStateResponse {
   cities: CityConfig[];
@@ -188,7 +195,7 @@ export function sendBotCommand(
 }
 
 export function testWebhookEndpoint(
-  endpoint: '/api/whatsapp/webhook' | '/api/whatsapp/green-api',
+  target: WebhookTestTarget,
   command: string
 ): Promise<{
   ok: boolean;
@@ -197,38 +204,8 @@ export function testWebhookEndpoint(
   status: string;
   logs: WebhookLogEntry[];
 }> {
-  const payload =
-    endpoint === '/api/whatsapp/webhook'
-      ? {
-          entry: [
-            {
-              changes: [
-                {
-                  value: {
-                    messages: [
-                      {
-                        from: '77010000000',
-                        text: { body: command },
-                      },
-                    ],
-                  },
-                },
-              ],
-            },
-          ],
-        }
-      : {
-          senderData: {
-            chatId: '77010000000@c.us',
-            senderName: 'Виталий (тест)',
-          },
-          messageData: {
-            textMessageData: { textMessage: command },
-          },
-        };
-
-  return requestJson(endpoint, {
+  return requestJson('/api/whatsapp/test', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ target, command }),
   });
 }
