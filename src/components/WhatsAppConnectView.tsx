@@ -1,6 +1,11 @@
 import { useState } from 'react';
-import { Check, Copy, Play, ShieldCheck } from 'lucide-react';
-import type { WebhookInfo, WebhookTestTarget } from '../api/client';
+import { Check, Copy, Play, RefreshCw, ShieldCheck, Smartphone } from 'lucide-react';
+import {
+  fetchEvolutionStatus,
+  requestEvolutionPairingCode,
+  type WebhookInfo,
+  type WebhookTestTarget,
+} from '../api/client';
 import type { WebhookLogEntry } from '../shared/types';
 
 interface WhatsAppConnectViewProps {
@@ -41,6 +46,14 @@ export function WhatsAppConnectView({
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
 
+  const [pairingPhone, setPairingPhone] = useState('');
+  const [pairingLoading, setPairingLoading] = useState(false);
+  const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [pairingConnected, setPairingConnected] = useState(false);
+  const [pairingError, setPairingError] = useState<string | null>(null);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [evoStatusText, setEvoStatusText] = useState<string | null>(null);
+
   const apiBase =
     webhookInfo.appUrl && !webhookInfo.appUrl.includes('MY_APP_URL')
       ? webhookInfo.appUrl.replace(/\/+$/, '')
@@ -64,15 +77,10 @@ export function WhatsAppConnectView({
     '',
     '# 3. Создаём случайный ключ доступа и запускаем 2 изолированных контейнера (лимит по 512MB RAM)',
     'echo "EVOLUTION_API_KEY=$(openssl rand -hex 16)" > .env.oracle',
-    'cat .env.oracle',
     'sudo docker compose --env-file .env.oracle -f docker-compose.oracle.yml up -d --build',
     '',
-    '# 4. Если на сервере включён ufw/iptables — разрешаем только новые порты 3010 и 8085:',
-    '# sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 3010 -j ACCEPT',
-    '# sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 8085 -j ACCEPT',
-    '# После запуска:',
-    '# Планер:      http://<IP_ORACLE>:3010',
-    '# QR-менеджер: http://<IP_ORACLE>:8085/manager',
+    '# 4. После запуска откройте планер на телефоне: http://<IP_ORACLE>:3010',
+    '# Перейдите в «Подключение WhatsApp», введите номер телефона и получите 8-значный код (без QR!).',
   ].join('\n');
 
   const evolutionGcpScript = [
@@ -153,6 +161,50 @@ export function WhatsAppConnectView({
       );
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleRequestPairingCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPairingLoading(true);
+    setPairingError(null);
+    setPairingCode(null);
+    setPairingConnected(false);
+    try {
+      const res = await requestEvolutionPairingCode(pairingPhone);
+      if (res.connected) {
+        setPairingConnected(true);
+        setEvoStatusText(`WhatsApp подключён (инстанс ${res.instance})`);
+      } else {
+        setPairingCode(res.pairingCode);
+      }
+    } catch (err) {
+      setPairingError(
+        err instanceof Error ? err.message : 'Не удалось получить 8-значный код.'
+      );
+    } finally {
+      setPairingLoading(false);
+    }
+  };
+
+  const handleCheckEvoStatus = async () => {
+    setCheckingStatus(true);
+    setPairingError(null);
+    try {
+      const res = await fetchEvolutionStatus();
+      if (!res.configured) {
+        setEvoStatusText('EVOLUTION_API_URL ещё не задан на сервере');
+      } else if (res.connected) {
+        setPairingConnected(true);
+        setEvoStatusText(`Подключено (${res.instance})`);
+      } else {
+        setPairingConnected(false);
+        setEvoStatusText(`Не подключено (статус: ${res.state})`);
+      }
+    } catch {
+      setEvoStatusText('Не удалось проверить статус Evolution API');
+    } finally {
+      setCheckingStatus(false);
     }
   };
 
@@ -247,33 +299,88 @@ export function WhatsAppConnectView({
               </p>
             </div>
 
-            {/* Webhook URL */}
-            <div className="space-y-2">
-              <label className="block text-xs font-medium text-slate-700">
-                Webhook URL (при запуске через docker-compose.oracle.yml прописывается автоматически)
-              </label>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-800 overflow-x-auto whitespace-nowrap">
-                  {evolutionWebhookUrl}
-                </code>
+            {/* Fast 8-Digit Pairing Code Block (No QR Scanning Needed) */}
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                    <Smartphone className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>Привязка WhatsApp по 8-значному коду (быстрее, без QR)</span>
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    После запуска на Oracle Cloud введите номер телефона бота — сервер сразу выдаст 8-значный код. В WhatsApp откройте <span className="font-medium text-slate-800">Связанные устройства → Привязка устройства → Связать по номеру телефона</span> и введите этот код.
+                  </p>
+                </div>
                 <button
                   type="button"
-                  onClick={() => copyText('evo-url', evolutionWebhookUrl)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                  disabled={checkingStatus}
+                  onClick={handleCheckEvoStatus}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
                 >
-                  {copiedKey === 'evo-url' ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-700" />
-                      <span>Скопировано</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Копировать URL</span>
-                    </>
-                  )}
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+                  <span>Проверить статус</span>
                 </button>
               </div>
+
+              <form
+                onSubmit={handleRequestPairingCode}
+                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+              >
+                <label htmlFor="evo-pairing-phone" className="sr-only">
+                  Номер телефона WhatsApp для 8-значного кода
+                </label>
+                <input
+                  id="evo-pairing-phone"
+                  type="tel"
+                  value={pairingPhone}
+                  onChange={(e) => setPairingPhone(e.target.value)}
+                  placeholder="+7 701 123 45 67"
+                  className="flex-1 h-9 px-3 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                />
+                <button
+                  type="submit"
+                  disabled={pairingLoading || !pairingPhone.trim()}
+                  className="h-9 px-4 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <span>
+                    {pairingLoading ? 'Запрос кода...' : 'Получить 8-значный код'}
+                  </span>
+                </button>
+              </form>
+
+              {evoStatusText && (
+                <p
+                  className={`text-xs font-medium ${
+                    pairingConnected ? 'text-emerald-700' : 'text-slate-600'
+                  }`}
+                >
+                  Статус: {evoStatusText}
+                </p>
+              )}
+
+              {pairingError && (
+                <p className="text-xs text-red-700 leading-relaxed">{pairingError}</p>
+              )}
+
+              {pairingCode && (
+                <div className="p-3 bg-white border border-emerald-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <span className="block text-[11px] text-slate-500">
+                      Введите этот код в WhatsApp (действует ~60 сек):
+                    </span>
+                    <span className="block text-xl font-mono font-bold tracking-widest tabular-nums text-slate-900">
+                      {pairingCode}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyText('pairing-code', pairingCode)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-300 rounded-lg hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    {copiedKey === 'pairing-code' ? 'Код скопирован' : 'Копировать код'}
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* 4-Step Safe Side-by-Side Oracle Cloud Guide */}
@@ -288,10 +395,10 @@ export function WhatsAppConnectView({
               </li>
               <li className="space-y-1">
                 <span className="font-semibold text-slate-900">
-                  02. Откройте порты 3010 и 8085 в Oracle Cloud
+                  02. Откройте порт 3010 в Oracle Cloud
                 </span>
                 <p className="text-slate-600 leading-relaxed">
-                  В Oracle Cloud → Networking → Security Lists → Add Ingress Rules добавьте 2 правила TCP для <span className="font-mono text-slate-800">3010</span> (планер) и <span className="font-mono text-slate-800">8085</span> (QR-менеджер). Старые правила вашего сайта не меняйте.
+                  В Oracle Cloud → Networking → Security Lists → Add Ingress Rule добавьте TCP-порт <span className="font-mono text-slate-800">3010</span> (планер). Порт <span className="font-mono text-slate-800">8085</span> даже открывать наружу не обязательно — код запрашивается прямо отсюда!
                 </p>
               </li>
               <li className="space-y-1">
@@ -299,15 +406,15 @@ export function WhatsAppConnectView({
                   03. Клонируйте в отдельную папку и запустите Docker Compose
                 </span>
                 <p className="text-slate-600 leading-relaxed">
-                  Выполните команды ниже на вашем Oracle-сервере: сначала проверяются свободная память и порты, затем поднимаются 2 контейнера с автоперезапуском и сохранением QR-сессии на диске.
+                  Выполните команды ниже на вашем Oracle-сервере: сначала проверяются свободная память и порты, затем поднимаются 2 изолированных контейнера с сохранением сессии WhatsApp на диске.
                 </p>
               </li>
               <li className="space-y-1">
                 <span className="font-semibold text-slate-900">
-                  04. Отсканируйте QR и проверьте /данные Астана
+                  04. Привяжите WhatsApp по 8-значному коду выше
                 </span>
                 <p className="text-slate-600 leading-relaxed">
-                  Откройте <span className="font-mono text-slate-800">http://IP_ORACLE:8085/manager</span>, введите ключ из <span className="font-mono text-slate-800">.env.oracle</span>, создайте инстанс <span className="font-mono text-slate-800">planner</span> и отсканируйте QR из WhatsApp. Вебхук уже связан с планером автоматически.
+                  Откройте <span className="font-mono text-slate-800">http://IP_ORACLE:3010</span> на телефоне, введите номер WhatsApp в поле выше, скопируйте 8-значный код и введите его в WhatsApp (Связанные устройства → Связать по номеру телефона).
                 </p>
               </li>
             </ol>

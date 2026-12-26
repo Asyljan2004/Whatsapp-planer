@@ -391,6 +391,57 @@ export function isAllowedWahaBaseUrl(rawUrl: string): string | null {
 }
 
 /**
+ * Normalizes a Kazakhstan / international WhatsApp phone number to pure digits (10-15 digits).
+ * Converts leading "8" on 11-digit KZ/RU numbers (e.g., 87011234567) to "7" (77011234567).
+ */
+export function normalizeWhatsAppPhoneNumber(rawPhone: string): string | null {
+  let digits = rawPhone.replace(/\D+/g, '');
+  if (digits.length === 11 && digits.startsWith('8')) {
+    digits = `7${digits.slice(1)}`;
+  }
+  if (!/^\d{10,15}$/.test(digits)) {
+    return null;
+  }
+  return digits;
+}
+
+/**
+ * Formats an 8-character WhatsApp pairing code cleanly as XXXX-XXXX.
+ */
+export function formatPairingCode(rawCode: string): string {
+  const clean = rawCode.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  if (clean.length === 8) {
+    return `${clean.slice(0, 4)}-${clean.slice(4)}`;
+  }
+  return rawCode.trim();
+}
+
+/**
+ * Extracts pairingCode or connected status from an Evolution API v2 /instance/connect response.
+ */
+export function parseEvolutionConnectResponse(body: unknown): {
+  connected: boolean;
+  pairingCode: string | null;
+} {
+  if (!body || typeof body !== 'object') {
+    return { connected: false, pairingCode: null };
+  }
+  const root = body as Record<string, unknown>;
+  const instanceObj = root.instance as Record<string, unknown> | undefined;
+  const state = cleanStr(instanceObj?.state ?? root.state, 30).toLowerCase();
+  if (state === 'open' || state === 'connected') {
+    return { connected: true, pairingCode: null };
+  }
+  const rawPairing =
+    cleanStr(root.pairingCode, 32) ||
+    cleanStr((root.qrcode as Record<string, unknown> | undefined)?.pairingCode, 32);
+  if (rawPairing) {
+    return { connected: false, pairingCode: formatPairingCode(rawPairing) };
+  }
+  return { connected: false, pairingCode: null };
+}
+
+/**
  * Small bounded in-memory message ID set so webhook retries never double-reply.
  */
 export function createMessageDeduplicator(maxSize = 500) {

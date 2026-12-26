@@ -22,6 +22,8 @@ import {
 import {
   createMessageDeduplicator,
   isAllowedWahaBaseUrl,
+  normalizeWhatsAppPhoneNumber,
+  parseEvolutionConnectResponse,
   parseMetaWebhookPayload,
   parsePhoneAutoResponderPayload,
   parseWahaOrEvolutionPayload,
@@ -1568,6 +1570,161 @@ async function createApp() {
     } catch (err) {
       console.error('Webhook self-test error:', err);
       res.status(500).json({ error: 'Ошибка проверки вебхука.' });
+    }
+  });
+
+  // Request an 8-digit WhatsApp Pairing Code from Evolution API v2 (faster than QR, works from 1 phone)
+  app.post('/api/whatsapp/evolution/pairing-code', async (req, res) => {
+    const rawPhone = sanitizeText(req.body?.phone, 40);
+    const digits = normalizeWhatsAppPhoneNumber(rawPhone);
+    if (!digits) {
+      res.status(400).json({
+        error:
+          'Введите номер телефона WhatsApp с кодом страны (например, +7 701 123 45 67).',
+      });
+      return;
+    }
+
+    const rawBaseUrl = process.env.EVOLUTION_API_URL?.trim();
+    const baseUrl = rawBaseUrl ? isAllowedWahaBaseUrl(rawBaseUrl) : null;
+    if (!baseUrl) {
+      res.status(400).json({
+        error:
+          'EVOLUTION_API_URL ещё не задан на сервере. После запуска docker-compose.oracle.yml на Oracle Cloud эта кнопка заработает автоматически.',
+      });
+      return;
+    }
+
+    const apiKey = process.env.EVOLUTION_API_KEY?.trim() || '';
+    const instanceName =
+      sanitizeText(req.body?.instance, 40).replace(/[^A-Za-z0-9_-]/g, '') ||
+      process.env.EVOLUTION_INSTANCE?.trim() ||
+      'planner';
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (apiKey) headers['apikey'] = apiKey;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      // 1. Ensure instance exists (ignore if already created)
+      await fetch(`${baseUrl}/instance/create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          instanceName,
+          integration: 'WHATSAPP-BAILEYS',
+          qrcode: true,
+          number: digits,
+        }),
+        signal: controller.signal,
+      }).catch(() => {});
+
+      // 2. Request 8-digit pairing code for the phone number
+      const connectRes = await fetch(
+        `${baseUrl}/instance/connect/${encodeURIComponent(instanceName)}?number=${encodeURIComponent(digits)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        }
+      );
+
+      const data = await connectRes.json().catch(() => ({}));
+      if (!connectRes.ok) {
+        res.status(502).json({
+          error: `Evolution API вернул HTTP ${connectRes.status}. Проверьте EVOLUTION_API_KEY и что контейнер evolution-api запущен.`,
+        });
+        return;
+      }
+
+      const parsed = parseEvolutionConnectResponse(data);
+      if (parsed.connected) {
+        res.json({
+          ok: true,
+          connected: true,
+          pairingCode: null,
+          phone: digits,
+          instance: instanceName,
+        });
+        return;
+      }
+
+      if (!parsed.pairingCode) {
+        res.status(502).json({
+          error:
+            'Evolution API не вернул 8-значный код (возможно, инстанс ещё инициализируется — повторите запрос через 3 секунды).',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        connected: false,
+        pairingCode: parsed.pairingCode,
+        phone: digits,
+        instance: instanceName,
+      });
+    } catch (err) {
+      console.error('Evolution pairing code error:', err);
+      res.status(502).json({
+        error:
+          'Не удалось связаться с Evolution API. Проверьте, что контейнер запущен и доступен по EVOLUTION_API_URL.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // Check Evolution API WhatsApp connection status
+  app.get('/api/whatsapp/evolution/status', async (_req, res) => {
+    const rawBaseUrl = process.env.EVOLUTION_API_URL?.trim();
+    const baseUrl = rawBaseUrl ? isAllowedWahaBaseUrl(rawBaseUrl) : null;
+    const instanceName = process.env.EVOLUTION_INSTANCE?.trim() || 'planner';
+    if (!baseUrl) {
+      res.json({
+        configured: false,
+        connected: false,
+        state: 'unconfigured',
+        instance: instanceName,
+      });
+      return;
+    }
+
+    const headers: Record<string, string> = {};
+    const apiKey = process.env.EVOLUTION_API_KEY?.trim();
+    if (apiKey) headers['apikey'] = apiKey;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const statusRes = await fetch(
+        `${baseUrl}/instance/connectionState/${encodeURIComponent(instanceName)}`,
+        { headers, signal: controller.signal }
+      );
+      const data = (await statusRes.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      const instanceObj = data.instance as Record<string, unknown> | undefined;
+      const state = sanitizeText(instanceObj?.state ?? data.state, 30) || 'close';
+      res.json({
+        configured: true,
+        connected: state.toLowerCase() === 'open',
+        state,
+        instance: instanceName,
+      });
+    } catch {
+      res.json({
+        configured: true,
+        connected: false,
+        state: 'unreachable',
+        instance: instanceName,
+      });
+    } finally {
+      clearTimeout(timer);
     }
   });
 

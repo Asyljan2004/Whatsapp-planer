@@ -5,6 +5,8 @@ import {
   createMessageDeduplicator,
   isAllowedWahaBaseUrl,
   isExplicitBotCommand,
+  normalizeWhatsAppPhoneNumber,
+  parseEvolutionConnectResponse,
   parseMetaWebhookPayload,
   parsePhoneAutoResponderPayload,
   parseWahaOrEvolutionPayload,
@@ -210,4 +212,21 @@ test('parsePhoneAutoResponderPayload parses AutoResponder for WA and WhatsAuto f
     assert.equal(whatsAuto.isGroup, true);
     assert.equal(whatsAuto.text, '/данные Алматы');
   }
+});
+
+test('normalizeWhatsAppPhoneNumber normalizes KZ formats (+7 and 8) and rejects invalid phones', () => {
+  assert.equal(normalizeWhatsAppPhoneNumber('+7 (701) 123-45-67'), '77011234567');
+  assert.equal(normalizeWhatsAppPhoneNumber('8 707 555 44 33'), '77075554433');
+  assert.equal(normalizeWhatsAppPhoneNumber('12345'), null);
+});
+
+test('parseEvolutionConnectResponse formats 8-char pairing code and detects open session', () => {
+  assert.deepEqual(parseEvolutionConnectResponse({ pairingCode: 'AB12CD34' }), {
+    connected: false,
+    pairingCode: 'AB12-CD34',
+  });
+  assert.deepEqual(
+    parseEvolutionConnectResponse({ instance: { state: 'open' } }),
+    { connected: true, pairingCode: null }
+  );
 });

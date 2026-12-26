@@ -209,3 +209,25 @@ export function testWebhookEndpoint(
     body: JSON.stringify({ target, command }),
   });
 }
+
+export function requestEvolutionPairingCode(phone: string): Promise<{
+  ok: boolean;
+  connected: boolean;
+  pairingCode: string | null;
+  phone: string;
+  instance: string;
+}> {
+  return requestJson('/api/whatsapp/evolution/pairing-code', {
+    method: 'POST',
+    body: JSON.stringify({ phone }),
+  });
+}
+
+export function fetchEvolutionStatus(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  state: string;
+  instance: string;
+}> {
+  return requestJson('/api/whatsapp/evolution/status');
+}
