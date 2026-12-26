@@ -45,7 +45,7 @@ services:
       - evolution-api
 
   evolution-api:
-    image: evoapicloud/evolution-api:v2.2.3
+    image: evoapicloud/evolution-api:latest
     container_name: evolution-planner-wa
     restart: unless-stopped
     mem_limit: 512m
@@ -72,6 +72,7 @@ services:
       CACHE_REDIS_ENABLED: "false"
       CACHE_LOCAL_ENABLED: "true"
       DEL_INSTANCE: "false"
+      WEBHOOK_BY_EVENTS: "false"
       WEBHOOK_GLOBAL_ENABLED: "true"
       WEBHOOK_GLOBAL_URL: http://planner-bot:3000/api/whatsapp/evolution
       WEBHOOK_GLOBAL_WEBHOOK_BY_EVENTS: "false"

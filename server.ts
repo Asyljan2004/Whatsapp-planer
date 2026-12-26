@@ -1260,6 +1260,7 @@ async function createApp() {
   };
 
   app.post('/api/whatsapp/evolution', handleEvolutionOrWahaWebhook);
+  app.post('/api/whatsapp/evolution/:event', handleEvolutionOrWahaWebhook);
   app.post('/api/whatsapp/waha', handleEvolutionOrWahaWebhook);
 
   // Zero-PC, Zero-VPS Phone AutoResponder Webhook (AutoResponder for WA & WhatsAuto) — 0 ₽ forever, unlimited groups
