@@ -34,7 +34,7 @@ export function WhatsAppConnectView({
   onTestWebhook,
 }: WhatsAppConnectViewProps) {
   const [mode, setMode] = useState<ConnectMode>('evolution-free');
-  const [evoDeployTab, setEvoDeployTab] = useState<'gcp' | 'env'>('gcp');
+  const [evoDeployTab, setEvoDeployTab] = useState<'oracle' | 'gcp' | 'env'>('oracle');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [testCommand, setTestCommand] = useState('/данные Астана');
   const [testing, setTesting] = useState(false);
@@ -53,6 +53,27 @@ export function WhatsAppConnectView({
   const plainTextUrl = `${apiBase}/api/whatsapp/plain?q=/данные Астана`;
   const greenWebhookUrl = `${apiBase}/api/whatsapp/green-api`;
   const metaWebhookUrl = `${apiBase}/api/whatsapp/webhook`;
+
+  const evolutionOracleScript = [
+    '# 1. Проверяем свободную память и что порты 3010 и 8085 не заняты вашим сайтом',
+    'free -h && sudo ss -tulpn | grep -E ":(3010|8085)\\b" || echo "Порты 3010 и 8085 свободны"',
+    '',
+    '# 2. Клонируем проект в ОТДЕЛЬНУЮ папку (ваш текущий сайт не затрагивается)',
+    'git clone https://github.com/<ВАШ_ЛОГИН>/<ВАШ_РЕПОЗИТОРИЙ>.git ~/whatsapp-planner-bot',
+    'cd ~/whatsapp-planner-bot',
+    '',
+    '# 3. Создаём случайный ключ доступа и запускаем 2 изолированных контейнера (лимит по 512MB RAM)',
+    'echo "EVOLUTION_API_KEY=$(openssl rand -hex 16)" > .env.oracle',
+    'cat .env.oracle',
+    'sudo docker compose --env-file .env.oracle -f docker-compose.oracle.yml up -d --build',
+    '',
+    '# 4. Если на сервере включён ufw/iptables — разрешаем только новые порты 3010 и 8085:',
+    '# sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 3010 -j ACCEPT',
+    '# sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 8085 -j ACCEPT',
+    '# После запуска:',
+    '# Планер:      http://<IP_ORACLE>:3010',
+    '# QR-менеджер: http://<IP_ORACLE>:8085/manager',
+  ].join('\n');
 
   const evolutionGcpScript = [
     '# Вставьте в Google Cloud → VM instances → кнопка SSH (прямо в браузере)',
@@ -135,6 +156,13 @@ export function WhatsAppConnectView({
     }
   };
 
+  const activeEvoSnippet =
+    evoDeployTab === 'oracle'
+      ? evolutionOracleScript
+      : evoDeployTab === 'gcp'
+        ? evolutionGcpScript
+        : evolutionCloudEnv;
+
   return (
     <div className="space-y-8">
       <section className="space-y-4">
@@ -164,7 +192,7 @@ export function WhatsAppConnectView({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            1. Evolution API (Google Cloud · 0 ₽ 24/7)
+            1. Evolution API (Oracle Cloud · 0 ₽ 24/7)
           </button>
           <button
             type="button"
@@ -207,22 +235,22 @@ export function WhatsAppConnectView({
           </button>
         </div>
 
-        {/* Mode 1: Evolution API v2 on Google Cloud Always Free (Unlimited & 24/7, Zero Corporate PC) */}
+        {/* Mode 1: Evolution API v2 on Existing Oracle Cloud (Isolated Side-by-Side via GitHub) */}
         {mode === 'evolution-free' && (
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
             <div className="space-y-1">
               <h3 className="text-sm font-semibold text-slate-900">
-                Evolution API v2 на Google Cloud Always Free (e2-micro) — 0 ₽ навсегда и 24/7
+                Evolution API v2 + этот планер на вашем Oracle Cloud — рядом с вашим сайтом, 0 ₽ и 24/7
               </h3>
               <p className="text-xs text-slate-600 max-w-3xl leading-relaxed">
-                Открытый WhatsApp-шлюз по QR-коду: безлимит чатов и групп, без официального Meta API и без установки программ на корпоративный ПК — настраивается через встроенную кнопку SSH прямо в браузере Google Cloud. В группах бот отвечает только на команды (/данные, /города, /помощь).
+                Ставится через GitHub в отдельную папку и 2 изолированных Docker-контейнера (<span className="font-mono text-slate-800">docker-compose.oracle.yml</span>) на отдельные порты <span className="font-mono text-slate-800">3010</span> и <span className="font-mono text-slate-800">8085</span> с лимитом памяти по 512 МБ. Ваш текущий сайт, Nginx и порты 80/443/3000 вообще не затрагиваются, а вебхук работает внутри приватной сети Docker без настройки SSL.
               </p>
             </div>
 
             {/* Webhook URL */}
             <div className="space-y-2">
               <label className="block text-xs font-medium text-slate-700">
-                Готовый Webhook URL для Evolution API v2 (уже подставлен в скрипт ниже)
+                Webhook URL (при запуске через docker-compose.oracle.yml прописывается автоматически)
               </label>
               <div className="flex items-center gap-2">
                 <code className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-800 overflow-x-auto whitespace-nowrap">
@@ -248,38 +276,38 @@ export function WhatsAppConnectView({
               </div>
             </div>
 
-            {/* 4-Step Google Cloud Always Free Guide (Strict 0 RUB Checklist) */}
+            {/* 4-Step Safe Side-by-Side Oracle Cloud Guide */}
             <ol className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100 text-xs">
               <li className="space-y-1">
                 <span className="font-semibold text-slate-900">
-                  01. Создайте бесплатную VM в Google Cloud (важные параметры для 0 ₽)
+                  01. Сохраните этот проект в свой GitHub
                 </span>
                 <p className="text-slate-600 leading-relaxed">
-                  В <span className="font-mono text-slate-800">console.cloud.google.com</span> → Compute Engine → VM instances → Create Instance. Выберите регион строго <span className="font-mono text-slate-800">us-central1</span>, <span className="font-mono text-slate-800">us-west1</span> или <span className="font-mono text-slate-800">us-east1</span>, тип машины <span className="font-mono text-slate-800">e2-micro</span>, ОС Ubuntu 24.04 и диск строго <span className="font-medium text-slate-800">Standard persistent disk</span> (не Balanced!) до 30 ГБ.
+                  В AI Studio выгрузите проект в новый репозиторий GitHub (в корне уже лежат готовые <span className="font-mono text-slate-800">Dockerfile</span> и <span className="font-mono text-slate-800">docker-compose.oracle.yml</span>).
                 </p>
               </li>
               <li className="space-y-1">
                 <span className="font-semibold text-slate-900">
-                  02. Откройте порт 8080 в Firewall и нажмите SSH в браузере
+                  02. Откройте порты 3010 и 8085 в Oracle Cloud
                 </span>
                 <p className="text-slate-600 leading-relaxed">
-                  В VPC network → Firewall создайте правило для входящего TCP-порта <span className="font-mono text-slate-800">8080</span> (Source <span className="font-mono text-slate-800">0.0.0.0/0</span>). Затем вернитесь к VM и нажмите кнопку <span className="font-medium text-slate-800">SSH</span> — терминал откроется прямо в браузере без программ на ПК.
+                  В Oracle Cloud → Networking → Security Lists → Add Ingress Rules добавьте 2 правила TCP для <span className="font-mono text-slate-800">3010</span> (планер) и <span className="font-mono text-slate-800">8085</span> (QR-менеджер). Старые правила вашего сайта не меняйте.
                 </p>
               </li>
               <li className="space-y-1">
                 <span className="font-semibold text-slate-900">
-                  03. Вставьте 1 скрипт ниже — он сам настроит swap 2 ГБ и Docker
+                  03. Клонируйте в отдельную папку и запустите Docker Compose
                 </span>
                 <p className="text-slate-600 leading-relaxed">
-                  Скрипт добавит 2 ГБ файла подкачки (чтобы 1 ГБ RAM хватало с запасом), запустит Evolution API с сохранением QR-сессии на диске и выведет ссылку <span className="font-mono text-slate-800">Manager (QR)</span> и сгенерированный ключ.
+                  Выполните команды ниже на вашем Oracle-сервере: сначала проверяются свободная память и порты, затем поднимаются 2 контейнера с автоперезапуском и сохранением QR-сессии на диске.
                 </p>
               </li>
               <li className="space-y-1">
                 <span className="font-semibold text-slate-900">
-                  04. Отсканируйте QR и пропишите 3 секрета на этом сервере
+                  04. Отсканируйте QR и проверьте /данные Астана
                 </span>
                 <p className="text-slate-600 leading-relaxed">
-                  Откройте ссылку Manager, создайте инстанс <span className="font-mono text-slate-800">planner</span> и отсканируйте QR из обычного WhatsApp. Затем добавьте выданные скриптом <span className="font-mono text-slate-800">EVOLUTION_API_URL</span>, <span className="font-mono text-slate-800">EVOLUTION_API_KEY</span> и <span className="font-mono text-slate-800">EVOLUTION_INSTANCE=planner</span> в секреты этого сервера.
+                  Откройте <span className="font-mono text-slate-800">http://IP_ORACLE:8085/manager</span>, введите ключ из <span className="font-mono text-slate-800">.env.oracle</span>, создайте инстанс <span className="font-mono text-slate-800">planner</span> и отсканируйте QR из WhatsApp. Вебхук уже связан с планером автоматически.
                 </p>
               </li>
             </ol>
@@ -287,7 +315,18 @@ export function WhatsAppConnectView({
             {/* Copyable Installer Script / Env Toggle */}
             <div className="space-y-2.5 pt-2 border-t border-slate-100">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg text-xs">
+                <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-lg text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setEvoDeployTab('oracle')}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                      evoDeployTab === 'oracle'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Oracle Cloud (рядом с вашим сайтом)
+                  </button>
                   <button
                     type="button"
                     onClick={() => setEvoDeployTab('gcp')}
@@ -297,7 +336,7 @@ export function WhatsAppConnectView({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Скрипт для Google Cloud (SSH в браузере)
+                    Google Cloud (SSH)
                   </button>
                   <button
                     type="button"
@@ -308,30 +347,21 @@ export function WhatsAppConnectView({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Переменные .env (для Render / Koyeb / HF)
+                    Переменные .env
                   </button>
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    copyText(
-                      evoDeployTab === 'gcp' ? 'evo-gcp' : 'evo-env',
-                      evoDeployTab === 'gcp' ? evolutionGcpScript : evolutionCloudEnv
-                    )
-                  }
+                  onClick={() => copyText(`evo-${evoDeployTab}`, activeEvoSnippet)}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
                 >
-                  {copiedKey === (evoDeployTab === 'gcp' ? 'evo-gcp' : 'evo-env')
+                  {copiedKey === `evo-${evoDeployTab}`
                     ? 'Скопировано'
-                    : evoDeployTab === 'gcp'
-                      ? 'Копировать скрипт'
-                      : 'Копировать конфиг'}
+                    : 'Копировать команды'}
                 </button>
               </div>
               <pre className="p-3.5 bg-slate-950 text-slate-100 rounded-lg text-xs font-mono overflow-x-auto leading-relaxed">
-                <code>
-                  {evoDeployTab === 'gcp' ? evolutionGcpScript : evolutionCloudEnv}
-                </code>
+                <code>{activeEvoSnippet}</code>
               </pre>
             </div>
 
