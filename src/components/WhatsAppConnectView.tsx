@@ -105,7 +105,7 @@ export function WhatsAppConnectView({
     `  -e WEBHOOK_GLOBAL_URL="${evolutionWebhookUrl}" \\`,
     '  -e WEBHOOK_GLOBAL_WEBHOOK_BY_EVENTS=false \\',
     '  -e WEBHOOK_EVENTS_MESSAGES_UPSERT=true \\',
-    '  atendai/evolution-api:v2.2.3',
+    '  evoapicloud/evolution-api:v2.2.3',
     'EXT_IP=$(curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)',
     'echo "========================================"',
     'echo "Manager (QR):       http://${EXT_IP}:8080/manager"',
@@ -116,7 +116,7 @@ export function WhatsAppConnectView({
   ].join('\n');
 
   const evolutionCloudEnv = [
-    '# Образ контейнера: atendai/evolution-api:v2.2.3 (порт 8080)',
+    '# Образ контейнера: evoapicloud/evolution-api:v2.2.3 (порт 8080)',
     '# Работает в 1 лёгком контейнере без внешней БД и без Redis',
     'SERVER_PORT=8080',
     'AUTHENTICATION_API_KEY=zamenite_na_sluchaynyy_klyuch',

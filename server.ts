@@ -196,7 +196,8 @@ async function fetchGoogleSheetsCsv(url: URL): Promise<string> {
   }
 }
 
-const XLSX_CACHE_TTL_MS = 60_000;
+const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const XLSX_CACHE_TTL_MS = AUTO_SYNC_INTERVAL_MS;
 let xlsxBufferCache: {
   spreadsheetId: string;
   buffer: Buffer;
@@ -379,6 +380,10 @@ async function ensureFreshSheetIfStale(force = false): Promise<void> {
 
 async function runCommandWithOptionalDate(command: string, autoRefresh: boolean) {
   if (autoRefresh) {
+    // Always fetch live data from Google Sheets right before answering a WhatsApp command
+    await ensureFreshSheetIfStale(true);
+  } else {
+    // Keep simulator aligned with the 5-minute auto-sync schedule
     await ensureFreshSheetIfStale(false);
   }
 
@@ -623,14 +628,9 @@ async function createApp() {
   );
   app.use(express.urlencoded({ extended: false, limit: '256kb' }));
 
-  // Full state endpoint (awaits sync on first boot or after 23:59 KZ midnight rollover)
+  // Full state endpoint (syncs on boot, after 23:59 KZ rollover, or if >5 min stale)
   app.get('/api/state', async (req, res) => {
-    const kzDateChanged =
-      store.sheetSync.lastSyncedKzDateKey !== getTodayKazakhstanDateKey();
-    if (
-      (!store.sheetSync.lastSyncedAt || kzDateChanged) &&
-      store.sheetSync.spreadsheetId
-    ) {
+    if (store.sheetSync.spreadsheetId) {
       await ensureFreshSheetIfStale(false);
     }
     res.json(getPublicState(req));
@@ -1746,8 +1746,14 @@ async function createApp() {
     console.log(`Planner WhatsApp Bot server listening on http://0.0.0.0:${PORT}`);
     // Trigger initial non-blocking sync from the configured Google Sheet
     if (store.sheetSync.spreadsheetId) {
-      ensureFreshSheetIfStale(false).catch(() => {});
+      ensureFreshSheetIfStale(true).catch(() => {});
     }
+    // Automatically refresh Google Sheet planner every 5 minutes in the background
+    setInterval(() => {
+      if (store.sheetSync.spreadsheetId) {
+        ensureFreshSheetIfStale(true).catch(() => {});
+      }
+    }, AUTO_SYNC_INTERVAL_MS);
   });
 }
 

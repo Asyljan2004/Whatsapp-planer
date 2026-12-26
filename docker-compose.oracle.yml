@@ -26,7 +26,7 @@ services:
       - evolution-api
 
   evolution-api:
-    image: atendai/evolution-api:v2.2.3
+    image: evoapicloud/evolution-api:v2.2.3
     container_name: evolution-planner-wa
     restart: unless-stopped
     mem_limit: 512m

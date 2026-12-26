@@ -155,6 +155,38 @@ export default function App() {
     loadState();
   }, [loadState]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const silentRefresh = async () => {
+      try {
+        const data = await fetchAppState();
+        if (cancelled) return;
+        setCities(data.cities);
+        setRows(data.rows);
+        setTrucks(data.trucks || []);
+        setSheetSync(data.sheetSync || DEFAULT_SHEET_SYNC);
+        setSettings(data.settings);
+        setLogs(data.logs);
+        setWebhookInfo(data.webhookInfo);
+      } catch {
+        // Keep current dashboard data on transient network error
+      }
+    };
+
+    const intervalId = window.setInterval(silentRefresh, 60_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void silentRefresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
   const existingHubs = useMemo(
     () => Array.from(new Set(rows.map((r) => r.hubName))),
     [rows]
