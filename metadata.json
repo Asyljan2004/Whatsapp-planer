@@ -1,0 +1,6 @@
+{
+  "name": "Планер Бот — WhatsApp диспетчерская",
+  "description": "Бесплатный WhatsApp-бот и диспетчерский планер погрузки по хабам и городам с фильтрами команд /данные.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

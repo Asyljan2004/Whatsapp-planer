@@ -1,0 +1,1142 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import {
+  executeBotCommand,
+  normalizeToken,
+  parsePlannerImport,
+  slugifyCityId,
+} from './src/shared/plannerEngine.ts';
+import { createInitialStoreData } from './src/shared/seedData.ts';
+import { generateFreeWhatsAppBotScript } from './src/shared/freeBotTemplate.ts';
+import {
+  buildXlsxExportUrl,
+  DEFAULT_PLANNER_SHEET_URL,
+  extractSpreadsheetId,
+  getTodayKazakhstanDateKey,
+  parseGoogleSheetXlsxBuffer,
+} from './src/shared/xlsxPlannerParser.ts';
+import type {
+  BotFormatSettings,
+  CityConfig,
+  DateScopeMode,
+  PlannerRow,
+  PlannerStoreData,
+  WebhookLogEntry,
+} from './src/shared/types.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_FILE = path.resolve(DATA_DIR, 'planner-store.json');
+
+function loadStore(): PlannerStoreData {
+  const defaults = createInitialStoreData();
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const raw = fs.readFileSync(DATA_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<PlannerStoreData>;
+      if (
+        Array.isArray(parsed.cities) &&
+        Array.isArray(parsed.rows) &&
+        parsed.settings
+      ) {
+        return {
+          cities: parsed.cities,
+          rows: parsed.rows,
+          trucks: Array.isArray(parsed.trucks) ? parsed.trucks : [],
+          sheetSync: {
+            ...defaults.sheetSync,
+            ...(parsed.sheetSync || {}),
+          },
+          settings: {
+            ...defaults.settings,
+            ...parsed.settings,
+          },
+          logs: Array.isArray(parsed.logs) ? parsed.logs.slice(0, 50) : [],
+        };
+      }
+    }
+  } catch (err) {
+    console.error('Failed to read planner store, falling back to seed:', err);
+  }
+  saveStore(defaults);
+  return defaults;
+}
+
+function saveStore(data: PlannerStoreData): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to persist planner store:', err);
+  }
+}
+
+let store: PlannerStoreData = loadStore();
+
+function clampCount(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.min(Math.floor(num), 999);
+}
+
+function sanitizeText(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function appendLog(entry: Omit<WebhookLogEntry, 'id' | 'timestamp'>): WebhookLogEntry {
+  const full: WebhookLogEntry = {
+    id: `log-${crypto.randomUUID().slice(0, 8)}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  store.logs = [full, ...store.logs].slice(0, 50);
+  saveStore(store);
+  return full;
+}
+
+function timingSafeCompare(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyOptionalBotSecret(req: express.Request): boolean {
+  const expected = process.env.BOT_API_SECRET?.trim();
+  if (!expected) return true;
+  const authHeader = req.header('authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearer) return false;
+  return timingSafeCompare(bearer, expected);
+}
+
+function isAllowedGoogleSheetsUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    const allowedHosts = new Set([
+      'docs.google.com',
+      'sheets.googleapis.com',
+    ]);
+    if (!allowedHosts.has(host)) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGoogleSheetsCsv(url: URL): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: { Accept: 'text/csv,text/plain' },
+    });
+
+    // Follow at most one safe redirect to googleusercontent.com (Google Sheets export CDN)
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) throw new Error('Пустой редирект Google Таблиц');
+      const nextUrl = new URL(location, url);
+      const nextHost = nextUrl.hostname.toLowerCase();
+      if (
+        nextUrl.protocol !== 'https:' ||
+        (!nextHost.endsWith('.googleusercontent.com') &&
+          nextHost !== 'docs.google.com')
+      ) {
+        throw new Error('Заблокирован редирект на сторонний домен');
+      }
+      const redirected = await fetch(nextUrl.toString(), {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!redirected.ok) {
+        throw new Error(`Google Таблица вернула статус ${redirected.status}`);
+      }
+      const text = await redirected.text();
+      if (text.length > 1_000_000) throw new Error('Файл таблицы превышает 1 МБ');
+      return text;
+    }
+
+    if (!response.ok) {
+      throw new Error(`Google Таблица вернула статус ${response.status}`);
+    }
+    const text = await response.text();
+    if (text.length > 1_000_000) throw new Error('Файл таблицы превышает 1 МБ');
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const XLSX_CACHE_TTL_MS = 60_000;
+let xlsxBufferCache: {
+  spreadsheetId: string;
+  buffer: Buffer;
+  fetchedAt: number;
+} | null = null;
+let activeSyncPromise: Promise<void> | null = null;
+
+async function fetchGoogleSheetXlsxBuffer(
+  spreadsheetId: string,
+  forceRefresh = false
+): Promise<Buffer> {
+  if (
+    !forceRefresh &&
+    xlsxBufferCache &&
+    xlsxBufferCache.spreadsheetId === spreadsheetId &&
+    Date.now() - xlsxBufferCache.fetchedAt < XLSX_CACHE_TTL_MS
+  ) {
+    return xlsxBufferCache.buffer;
+  }
+
+  let currentUrl = new URL(buildXlsxExportUrl(spreadsheetId));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+
+  try {
+    for (let hops = 0; hops < 3; hops++) {
+      const response = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) throw new Error('Пустой редирект Google Таблиц');
+        const nextUrl = new URL(location, currentUrl);
+        const nextHost = nextUrl.hostname.toLowerCase();
+        if (
+          nextUrl.protocol !== 'https:' ||
+          (!nextHost.endsWith('.googleusercontent.com') &&
+            nextHost !== 'docs.google.com')
+        ) {
+          throw new Error('Заблокирован редирект на сторонний домен');
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          `Google Таблица вернула HTTP ${response.status}. Проверьте, что открыт доступ по ссылке.`
+        );
+      }
+
+      const arrayBuf = await response.arrayBuffer();
+      if (arrayBuf.byteLength > 30_000_000) {
+        throw new Error('Размер таблицы превышает 30 МБ');
+      }
+      const buffer = Buffer.from(arrayBuf);
+      xlsxBufferCache = {
+        spreadsheetId,
+        buffer,
+        fetchedAt: Date.now(),
+      };
+      return buffer;
+    }
+    throw new Error('Слишком много редиректов при загрузке Google Таблицы');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizeDateScope(value: unknown): DateScopeMode {
+  if (value === 'today' || value === 'tomorrow' || value === 'today-tomorrow') {
+    return value;
+  }
+  return 'today-tomorrow';
+}
+
+async function syncFromGoogleSheetXlsx(params: {
+  url?: string;
+  dateScope?: DateScopeMode;
+  forceRefresh?: boolean;
+}): Promise<void> {
+  const targetUrl =
+    params.url?.trim() ||
+    store.sheetSync.spreadsheetUrl ||
+    DEFAULT_PLANNER_SHEET_URL;
+  const spreadsheetId = extractSpreadsheetId(targetUrl);
+  if (!spreadsheetId) {
+    throw new Error(
+      'Укажите корректную HTTPS-ссылку Google Таблицы (https://docs.google.com/spreadsheets/d/...).'
+    );
+  }
+
+  const targetScope: DateScopeMode =
+    params.dateScope || store.sheetSync.dateScope || 'today-tomorrow';
+
+  try {
+    const buffer = await fetchGoogleSheetXlsxBuffer(
+      spreadsheetId,
+      Boolean(params.forceRefresh)
+    );
+    const currentKzDateKey = getTodayKazakhstanDateKey();
+    const preserveManualUnloading =
+      Boolean(store.sheetSync.lastSyncedAt) &&
+      store.sheetSync.lastSyncedKzDateKey === currentKzDateKey &&
+      store.sheetSync.dateScope === targetScope;
+
+    const parsed = await parseGoogleSheetXlsxBuffer(buffer, {
+      existingCities: store.cities,
+      existingRows: preserveManualUnloading ? store.rows : [],
+      dateScope: targetScope,
+      separateCargoParcel: store.settings.separateCargoParcel,
+    });
+
+    store.cities = parsed.cities;
+    store.rows = parsed.rows;
+    store.trucks = parsed.trucks;
+    store.sheetSync = {
+      spreadsheetUrl: targetUrl,
+      spreadsheetId,
+      dateScope: parsed.dateScope,
+      todaySheetName: parsed.todaySheetName,
+      tomorrowSheetName: parsed.tomorrowSheetName,
+      todayDateLabel: parsed.todayDateLabel,
+      tomorrowDateLabel: parsed.tomorrowDateLabel,
+      activeSheetName: parsed.sheetName,
+      availableDateSheets: parsed.availableDateSheets,
+      lastSyncedAt: new Date().toISOString(),
+      lastSyncedKzDateKey: parsed.todayDateKey,
+      totalParsedTrucks: parsed.stats.totalParsedTrucks,
+      loadingTotal: parsed.stats.loadingTotal,
+      waitingTotal: parsed.stats.waitingTotal,
+      plannedTotal: parsed.stats.plannedTotal,
+      tomorrowPlannedExcluded: parsed.stats.tomorrowPlannedExcluded,
+      cancelledTotal: parsed.stats.cancelledTotal,
+      lastError: null,
+    };
+    store.settings.sheetsCsvUrl = targetUrl;
+    saveStore(store);
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Не удалось синхронизировать Google Таблицу.';
+    store.sheetSync = {
+      ...store.sheetSync,
+      lastError: message,
+    };
+    saveStore(store);
+    throw new Error(message);
+  }
+}
+
+async function ensureFreshSheetIfStale(force = false): Promise<void> {
+  if (!store.sheetSync.spreadsheetId) return;
+  const lastSyncMs = store.sheetSync.lastSyncedAt
+    ? Date.parse(store.sheetSync.lastSyncedAt)
+    : 0;
+  const kzDateChanged =
+    store.sheetSync.lastSyncedKzDateKey !== getTodayKazakhstanDateKey();
+  const isStale =
+    !lastSyncMs || kzDateChanged || Date.now() - lastSyncMs > XLSX_CACHE_TTL_MS;
+  if (!force && !isStale) return;
+
+  if (!activeSyncPromise) {
+    activeSyncPromise = syncFromGoogleSheetXlsx({
+      url: store.sheetSync.spreadsheetUrl,
+      dateScope: store.sheetSync.dateScope || 'today-tomorrow',
+      forceRefresh: force || kzDateChanged,
+    })
+      .catch((err) => {
+        console.error('Auto-sync Google Sheet warning:', err?.message || err);
+      })
+      .finally(() => {
+        activeSyncPromise = null;
+      });
+  }
+  await activeSyncPromise;
+}
+
+async function runCommandWithOptionalDate(command: string, autoRefresh: boolean) {
+  if (autoRefresh) {
+    await ensureFreshSheetIfStale(false);
+  }
+
+  // Optional "сегодня" / "завтра" modifier inside WhatsApp commands (only today & tomorrow allowed)
+  const tomorrowMatch = command.match(/(?:^|\s)(завтра)(?=$|\s|,)/i);
+  const todayMatch = command.match(/(?:^|\s)(сегодня)(?=$|\s|,)/i);
+  const requestedScope: DateScopeMode | null = tomorrowMatch
+    ? 'tomorrow'
+    : todayMatch
+      ? 'today'
+      : null;
+
+  if (requestedScope && store.sheetSync.spreadsheetId) {
+    const cleanCommand = command
+      .replace(/(?:^|\s)(завтра|сегодня)(?=$|\s|,)/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    try {
+      const buffer = await fetchGoogleSheetXlsxBuffer(
+        store.sheetSync.spreadsheetId,
+        false
+      );
+      const parsed = await parseGoogleSheetXlsxBuffer(buffer, {
+        existingCities: store.cities,
+        existingRows: [],
+        dateScope: requestedScope,
+        separateCargoParcel: store.settings.separateCargoParcel,
+      });
+      const result = executeBotCommand(
+        cleanCommand || '/данные',
+        parsed.rows,
+        parsed.cities,
+        store.settings
+      );
+      if (result.status === 'ok') {
+        const headerLabel =
+          requestedScope === 'tomorrow'
+            ? `Завтра (${parsed.tomorrowDateLabel}, лист ${parsed.tomorrowSheetName} — только на погрузке/в очереди)`
+            : `Сегодня (${parsed.todayDateLabel}, лист ${parsed.todaySheetName})`;
+        return {
+          ...result,
+          reply: `${headerLabel}\n\n${result.reply}`,
+        };
+      }
+      return result;
+    } catch (err) {
+      if (requestedScope === 'tomorrow') {
+        return {
+          commandType: 'data' as const,
+          reply:
+            err instanceof Error
+              ? err.message
+              : 'Лист на завтра ещё не создан в Google Таблице.',
+          matchedCityNames: [],
+          matchedHubNames: [],
+          status: 'not-found' as const,
+        };
+      }
+    }
+  }
+
+  return executeBotCommand(command, store.rows, store.cities, store.settings);
+}
+
+async function sendMetaWhatsAppReply(to: string, body: string): Promise<boolean> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+  if (!accessToken || !phoneNumberId) return false;
+  if (!/^\d{5,20}$/.test(phoneNumberId)) return false;
+
+  const res = await fetch(
+    `https://graph.facebook.com/v21.0/${phoneNumberId}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to,
+        type: 'text',
+        text: { body },
+      }),
+    }
+  );
+  return res.ok;
+}
+
+async function sendGreenApiReply(chatId: string, message: string): Promise<boolean> {
+  const idInstance = process.env.GREEN_API_ID_INSTANCE?.trim();
+  const apiToken = process.env.GREEN_API_TOKEN?.trim();
+  if (!idInstance || !apiToken) return false;
+  if (!/^\d{4,15}$/.test(idInstance)) return false;
+
+  const res = await fetch(
+    `https://api.green-api.com/waInstance${idInstance}/sendMessage/${encodeURIComponent(apiToken)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId, message }),
+    }
+  );
+  return res.ok;
+}
+
+function getPublicState(req: express.Request) {
+  const proto = req.header('x-forwarded-proto') || req.protocol || 'http';
+  const host = req.header('x-forwarded-host') || req.get('host') || `localhost:${PORT}`;
+  const appUrl = process.env.APP_URL?.trim() || `${proto}://${host}`;
+  return {
+    cities: store.cities,
+    rows: store.rows,
+    trucks: store.trucks,
+    sheetSync: store.sheetSync,
+    settings: store.settings,
+    logs: store.logs,
+    webhookInfo: {
+      appUrl,
+      metaConfigured: Boolean(
+        process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
+      ),
+      greenApiConfigured: Boolean(
+        process.env.GREEN_API_ID_INSTANCE && process.env.GREEN_API_TOKEN
+      ),
+      botSecretProtected: Boolean(process.env.BOT_API_SECRET),
+    },
+  };
+}
+
+async function createApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '512kb' }));
+
+  // Full state endpoint (awaits sync on first boot or after 23:59 KZ midnight rollover)
+  app.get('/api/state', async (req, res) => {
+    const kzDateChanged =
+      store.sheetSync.lastSyncedKzDateKey !== getTodayKazakhstanDateKey();
+    if (
+      (!store.sheetSync.lastSyncedAt || kzDateChanged) &&
+      store.sheetSync.spreadsheetId
+    ) {
+      await ensureFreshSheetIfStale(false);
+    }
+    res.json(getPublicState(req));
+  });
+
+  // Live Google Sheets XLSX sync with color-coded cell parsing (today + tomorrow only)
+  app.post('/api/planner/sync-google-xlsx', async (req, res) => {
+    const url = sanitizeText(req.body?.url, 500) || undefined;
+    const dateScope =
+      req.body?.dateScope !== undefined
+        ? normalizeDateScope(req.body.dateScope)
+        : undefined;
+    const forceRefresh = Boolean(req.body?.forceRefresh);
+
+    try {
+      await syncFromGoogleSheetXlsx({ url, dateScope, forceRefresh });
+      res.json(getPublicState(req));
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Ошибка синхронизации с Google Таблицей.',
+      });
+    }
+  });
+
+  // Create planner row
+  app.post('/api/rows', (req, res) => {
+    const cityId = sanitizeText(req.body?.cityId, 60);
+    const hubName = sanitizeText(req.body?.hubName, 60);
+    const route = sanitizeText(req.body?.route, 60);
+
+    if (!cityId || !hubName || !route) {
+      res.status(400).json({ error: 'Укажите город, хаб и направление.' });
+      return;
+    }
+
+    const cityExists = store.cities.some((c) => c.id === cityId);
+    if (!cityExists) {
+      res.status(400).json({ error: 'Выбранный город не найден.' });
+      return;
+    }
+
+    const row: PlannerRow = {
+      id: `row-${crypto.randomUUID().slice(0, 8)}`,
+      cityId,
+      hubName,
+      route,
+      loadingCount: clampCount(req.body?.loadingCount),
+      waitingCount: clampCount(req.body?.waitingCount),
+      unloadingCount: clampCount(req.body?.unloadingCount),
+      note: sanitizeText(req.body?.note, 140),
+      updatedAt: new Date().toISOString(),
+    };
+
+    store.rows.push(row);
+    saveStore(store);
+    res.status(201).json({ row, rows: store.rows });
+  });
+
+  // Update planner row
+  app.patch('/api/rows/:id', (req, res) => {
+    const id = sanitizeText(req.params.id, 60);
+    const idx = store.rows.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Запись планера не найдена.' });
+      return;
+    }
+
+    const current = store.rows[idx];
+    const nextCityId =
+      req.body?.cityId !== undefined
+        ? sanitizeText(req.body.cityId, 60)
+        : current.cityId;
+    if (!store.cities.some((c) => c.id === nextCityId)) {
+      res.status(400).json({ error: 'Указанный город не существует.' });
+      return;
+    }
+
+    const nextHubName =
+      req.body?.hubName !== undefined
+        ? sanitizeText(req.body.hubName, 60)
+        : current.hubName;
+    const nextRoute =
+      req.body?.route !== undefined
+        ? sanitizeText(req.body.route, 60)
+        : current.route;
+
+    if (!nextHubName || !nextRoute) {
+      res.status(400).json({ error: 'Хаб и направление не могут быть пустыми.' });
+      return;
+    }
+
+    const updated: PlannerRow = {
+      ...current,
+      cityId: nextCityId,
+      hubName: nextHubName,
+      route: nextRoute,
+      loadingCount:
+        req.body?.loadingCount !== undefined
+          ? clampCount(req.body.loadingCount)
+          : current.loadingCount,
+      waitingCount:
+        req.body?.waitingCount !== undefined
+          ? clampCount(req.body.waitingCount)
+          : current.waitingCount,
+      unloadingCount:
+        req.body?.unloadingCount !== undefined
+          ? clampCount(req.body.unloadingCount)
+          : current.unloadingCount,
+      note:
+        req.body?.note !== undefined
+          ? sanitizeText(req.body.note, 140)
+          : current.note,
+      updatedAt: new Date().toISOString(),
+    };
+
+    store.rows[idx] = updated;
+    saveStore(store);
+    res.json({ row: updated, rows: store.rows });
+  });
+
+  // Delete planner row
+  app.delete('/api/rows/:id', (req, res) => {
+    const id = sanitizeText(req.params.id, 60);
+    const before = store.rows.length;
+    store.rows = store.rows.filter((r) => r.id !== id);
+    if (store.rows.length === before) {
+      res.status(404).json({ error: 'Запись не найдена.' });
+      return;
+    }
+    saveStore(store);
+    res.json({ ok: true, rows: store.rows });
+  });
+
+  // Reset planner to initial Kazakhstan seed data
+  app.post('/api/rows/reset', (_req, res) => {
+    const fresh = createInitialStoreData();
+    store = {
+      ...fresh,
+      logs: store.logs,
+    };
+    saveStore(store);
+    res.json({ cities: store.cities, rows: store.rows, settings: store.settings });
+  });
+
+  // Import TSV/CSV pasted from Excel or Google Sheets
+  app.post('/api/planner/import', (req, res) => {
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const mode = req.body?.mode === 'replace' ? 'replace' : 'append';
+    if (!rawText.trim()) {
+      res.status(400).json({ error: 'Вставьте строки таблицы для импорта.' });
+      return;
+    }
+
+    const parsed = parsePlannerImport(rawText, store.cities);
+    if (parsed.rows.length === 0) {
+      res.status(400).json({
+        error:
+          'Не удалось распознать строки. Ожидается формат: Город, Хаб, Направление, Грузится, Ожидают, Выгрузка.',
+      });
+      return;
+    }
+
+    if (parsed.newCities.length > 0) {
+      store.cities = [...store.cities, ...parsed.newCities];
+    }
+
+    const now = new Date().toISOString();
+    const createdRows: PlannerRow[] = parsed.rows.map((r) => ({
+      ...r,
+      id: `row-${crypto.randomUUID().slice(0, 8)}`,
+      updatedAt: now,
+    }));
+
+    store.rows =
+      mode === 'replace' ? createdRows : [...store.rows, ...createdRows];
+    saveStore(store);
+
+    res.json({
+      importedCount: createdRows.length,
+      skippedLines: parsed.skippedLines,
+      addedCities: parsed.newCities.map((c) => c.name),
+      cities: store.cities,
+      rows: store.rows,
+    });
+  });
+
+  // Sync directly from a public Google Sheets CSV URL (SSRF-hardened)
+  app.post('/api/planner/sync-sheets', async (req, res) => {
+    const rawUrl = sanitizeText(req.body?.url, 500);
+    const mode = req.body?.mode === 'append' ? 'append' : 'replace';
+    const validUrl = isAllowedGoogleSheetsUrl(rawUrl);
+    if (!validUrl) {
+      res.status(400).json({
+        error:
+          'Разрешены только HTTPS-ссылки Google Таблиц (https://docs.google.com/spreadsheets/.../export?format=csv).',
+      });
+      return;
+    }
+
+    try {
+      const csvText = await fetchGoogleSheetsCsv(validUrl);
+      const parsed = parsePlannerImport(csvText, store.cities);
+      if (parsed.rows.length === 0) {
+        res.status(400).json({
+          error:
+            'В Google Таблице не найдено строк формата: Город, Хаб, Направление, Грузится, Ожидают, Выгрузка.',
+        });
+        return;
+      }
+
+      if (parsed.newCities.length > 0) {
+        store.cities = [...store.cities, ...parsed.newCities];
+      }
+
+      const now = new Date().toISOString();
+      const createdRows: PlannerRow[] = parsed.rows.map((r) => ({
+        ...r,
+        id: `row-${crypto.randomUUID().slice(0, 8)}`,
+        updatedAt: now,
+      }));
+
+      store.rows =
+        mode === 'replace' ? createdRows : [...store.rows, ...createdRows];
+      store.settings.sheetsCsvUrl = validUrl.toString();
+      saveStore(store);
+
+      res.json({
+        importedCount: createdRows.length,
+        skippedLines: parsed.skippedLines,
+        addedCities: parsed.newCities.map((c) => c.name),
+        cities: store.cities,
+        rows: store.rows,
+        settings: store.settings,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `Ошибка загрузки Google Таблицы: ${err.message}`
+            : 'Не удалось загрузить Google Таблицу.',
+      });
+    }
+  });
+
+  // Add city
+  app.post('/api/cities', (req, res) => {
+    const name = sanitizeText(req.body?.name, 50);
+    if (!name) {
+      res.status(400).json({ error: 'Введите название города.' });
+      return;
+    }
+
+    const normName = normalizeToken(name);
+    if (store.cities.some((c) => normalizeToken(c.name) === normName)) {
+      res.status(409).json({ error: 'Такой город уже есть в списке.' });
+      return;
+    }
+
+    const rawAliases = Array.isArray(req.body?.aliases)
+      ? req.body.aliases
+      : typeof req.body?.aliases === 'string'
+        ? req.body.aliases.split(',')
+        : [];
+    const aliases = Array.from(
+      new Set(
+        [normName, ...rawAliases.map((a: unknown) => sanitizeText(a, 30).toLowerCase())]
+          .filter(Boolean)
+      )
+    ).slice(0, 12);
+
+    let id = slugifyCityId(name);
+    if (store.cities.some((c) => c.id === id)) {
+      id = `${id}-${crypto.randomUUID().slice(0, 4)}`;
+    }
+
+    const city: CityConfig = {
+      id,
+      name,
+      aliases,
+      isPrimary: Boolean(req.body?.isPrimary),
+      sortOrder: store.cities.length + 1,
+    };
+
+    store.cities.push(city);
+    saveStore(store);
+    res.status(201).json({ city, cities: store.cities });
+  });
+
+  // Update city
+  app.patch('/api/cities/:id', (req, res) => {
+    const id = sanitizeText(req.params.id, 60);
+    const idx = store.cities.findIndex((c) => c.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Город не найден.' });
+      return;
+    }
+
+    const current = store.cities[idx];
+    const nextName =
+      req.body?.name !== undefined
+        ? sanitizeText(req.body.name, 50)
+        : current.name;
+    if (!nextName) {
+      res.status(400).json({ error: 'Название города не может быть пустым.' });
+      return;
+    }
+
+    let nextAliases = current.aliases;
+    if (req.body?.aliases !== undefined) {
+      const list = Array.isArray(req.body.aliases)
+        ? req.body.aliases
+        : typeof req.body.aliases === 'string'
+          ? req.body.aliases.split(',')
+          : [];
+      nextAliases = Array.from(
+        new Set(
+          [normalizeToken(nextName), ...list.map((a: unknown) => sanitizeText(a, 30).toLowerCase())]
+            .filter(Boolean)
+        )
+      ).slice(0, 12);
+    }
+
+    const updated: CityConfig = {
+      ...current,
+      name: nextName,
+      aliases: nextAliases,
+      isPrimary:
+        req.body?.isPrimary !== undefined
+          ? Boolean(req.body.isPrimary)
+          : current.isPrimary,
+    };
+
+    store.cities[idx] = updated;
+    saveStore(store);
+    res.json({ city: updated, cities: store.cities });
+  });
+
+  // Delete city
+  app.delete('/api/cities/:id', (req, res) => {
+    const id = sanitizeText(req.params.id, 60);
+    const exists = store.cities.some((c) => c.id === id);
+    if (!exists) {
+      res.status(404).json({ error: 'Город не найден.' });
+      return;
+    }
+    store.cities = store.cities.filter((c) => c.id !== id);
+    store.rows = store.rows.filter((r) => r.cityId !== id);
+    saveStore(store);
+    res.json({ ok: true, cities: store.cities, rows: store.rows });
+  });
+
+  // Update bot format settings
+  app.patch('/api/settings', async (req, res) => {
+    const prevSeparate = store.settings.separateCargoParcel;
+    const next: BotFormatSettings = {
+      ...store.settings,
+      loadingEmoji:
+        req.body?.loadingEmoji !== undefined
+          ? sanitizeText(req.body.loadingEmoji, 8)
+          : store.settings.loadingEmoji,
+      waitingEmoji:
+        req.body?.waitingEmoji !== undefined
+          ? sanitizeText(req.body.waitingEmoji, 8)
+          : store.settings.waitingEmoji,
+      unloadingEmoji:
+        req.body?.unloadingEmoji !== undefined
+          ? sanitizeText(req.body.unloadingEmoji, 8)
+          : store.settings.unloadingEmoji,
+      showUnloadingEmojiWhenOnlyUnloading:
+        req.body?.showUnloadingEmojiWhenOnlyUnloading !== undefined
+          ? Boolean(req.body.showUnloadingEmojiWhenOnlyUnloading)
+          : store.settings.showUnloadingEmojiWhenOnlyUnloading,
+      includeEmptyRoutes:
+        req.body?.includeEmptyRoutes !== undefined
+          ? Boolean(req.body.includeEmptyRoutes)
+          : store.settings.includeEmptyRoutes,
+      showTotalsFooter:
+        req.body?.showTotalsFooter !== undefined
+          ? Boolean(req.body.showTotalsFooter)
+          : store.settings.showTotalsFooter,
+      separateCargoParcel:
+        req.body?.separateCargoParcel !== undefined
+          ? Boolean(req.body.separateCargoParcel)
+          : store.settings.separateCargoParcel,
+      includePlannedInReply:
+        req.body?.includePlannedInReply !== undefined
+          ? Boolean(req.body.includePlannedInReply)
+          : store.settings.includePlannedInReply,
+      sheetsCsvUrl:
+        req.body?.sheetsCsvUrl !== undefined
+          ? sanitizeText(req.body.sheetsCsvUrl, 500)
+          : store.settings.sheetsCsvUrl,
+    };
+
+    store.settings = next;
+    saveStore(store);
+
+    // If Cargo/Parcel grouping changed and Google Sheet is connected, re-parse cleanly from cache
+    if (
+      prevSeparate !== next.separateCargoParcel &&
+      store.sheetSync.spreadsheetId
+    ) {
+      try {
+        await syncFromGoogleSheetXlsx({
+          url: store.sheetSync.spreadsheetUrl,
+          dateScope: store.sheetSync.dateScope || 'today-tomorrow',
+          forceRefresh: false,
+        });
+      } catch {
+        // Ignore if offline
+      }
+    }
+
+    res.json({
+      settings: store.settings,
+      rows: store.rows,
+      trucks: store.trucks,
+      sheetSync: store.sheetSync,
+    });
+  });
+
+  // Execute bot command (used by Simulator and Free Self-Hosted Bot)
+  app.post('/api/bot/command', async (req, res) => {
+    const sourceRaw = sanitizeText(req.body?.source, 30);
+    const source: WebhookLogEntry['source'] =
+      sourceRaw === 'free-bot-api' ||
+      sourceRaw === 'meta-webhook' ||
+      sourceRaw === 'green-api'
+        ? sourceRaw
+        : 'simulator';
+
+    if (source === 'free-bot-api' && !verifyOptionalBotSecret(req)) {
+      res.status(401).json({ error: 'Неверный BOT_API_SECRET.' });
+      return;
+    }
+
+    const command = sanitizeText(req.body?.command, 200);
+    const sender = sanitizeText(req.body?.sender, 60) || 'Виталий';
+
+    const result = await runCommandWithOptionalDate(
+      command,
+      source !== 'simulator'
+    );
+
+    const logEntry = appendLog({
+      source,
+      sender,
+      command: command || '/помощь',
+      matchedCities: result.matchedCityNames,
+      replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+      status: result.status,
+    });
+
+    res.json({
+      ...result,
+      logEntry,
+      logs: store.logs,
+    });
+  });
+
+  // GET shorthand for external free bot queries: /api/bot/command?q=/данные+Астана
+  app.get('/api/bot/command', async (req, res) => {
+    if (!verifyOptionalBotSecret(req)) {
+      res.status(401).json({ error: 'Неверный BOT_API_SECRET.' });
+      return;
+    }
+    const q = sanitizeText(req.query.q, 200) || '/данные';
+    const result = await runCommandWithOptionalDate(q, true);
+    res.json(result);
+  });
+
+  // Download ready-to-run 100% free Node.js WhatsApp bot script
+  app.get('/api/bot/download-free-script', (req, res) => {
+    const state = getPublicState(req);
+    const script = generateFreeWhatsAppBotScript(state.webhookInfo.appUrl);
+    res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="planner-whatsapp-bot.mjs"'
+    );
+    res.send(script);
+  });
+
+  // Meta WhatsApp Cloud API Webhook Verification (GET)
+  app.get('/api/whatsapp/webhook', (req, res) => {
+    const mode = sanitizeText(req.query['hub.mode'], 40);
+    const token = sanitizeText(req.query['hub.verify_token'], 200);
+    const challenge = sanitizeText(req.query['hub.challenge'], 200);
+    const expected = process.env.WHATSAPP_VERIFY_TOKEN?.trim();
+
+    if (mode === 'subscribe' && expected && timingSafeCompare(token, expected)) {
+      res.status(200).send(challenge);
+      return;
+    }
+    res.status(403).send('Verification failed');
+  });
+
+  // Meta WhatsApp Cloud API Incoming Message Webhook (POST)
+  app.post('/api/whatsapp/webhook', async (req, res) => {
+    try {
+      const entry = req.body?.entry?.[0];
+      const change = entry?.changes?.[0]?.value;
+      const message = change?.messages?.[0];
+      const textBody = sanitizeText(
+        message?.text?.body ?? req.body?.text ?? req.body?.command,
+        200
+      );
+      const from = sanitizeText(
+        message?.from ?? req.body?.from ?? 'WhatsApp-тест',
+        60
+      );
+
+      if (!textBody) {
+        res.status(200).json({ ok: true, ignored: true });
+        return;
+      }
+
+      const result = await runCommandWithOptionalDate(textBody, true);
+
+      let sentToWhatsApp = false;
+      if (message?.from && process.env.WHATSAPP_ACCESS_TOKEN) {
+        sentToWhatsApp = await sendMetaWhatsAppReply(message.from, result.reply);
+      }
+
+      appendLog({
+        source: 'meta-webhook',
+        sender: from,
+        command: textBody,
+        matchedCities: result.matchedCityNames,
+        replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+        status: result.status,
+      });
+
+      res.status(200).json({
+        ok: true,
+        sentToWhatsApp,
+        reply: result.reply,
+        status: result.status,
+        logs: store.logs,
+      });
+    } catch (err) {
+      console.error('Meta webhook error:', err);
+      res.status(500).json({ error: 'Ошибка обработки вебхука WhatsApp.' });
+    }
+  });
+
+  // Green-API Free Developer Tier Incoming Webhook (POST)
+  app.post('/api/whatsapp/green-api', async (req, res) => {
+    try {
+      const chatId = sanitizeText(
+        req.body?.senderData?.chatId ?? req.body?.chatId ?? 'GreenAPI-тест',
+        80
+      );
+      const senderName = sanitizeText(
+        req.body?.senderData?.senderName ?? req.body?.sender ?? chatId,
+        60
+      );
+      const textBody = sanitizeText(
+        req.body?.messageData?.textMessageData?.textMessage ??
+          req.body?.messageData?.extendedTextMessageData?.text ??
+          req.body?.command,
+        200
+      );
+
+      if (!textBody) {
+        res.status(200).json({ ok: true, ignored: true });
+        return;
+      }
+
+      const result = await runCommandWithOptionalDate(textBody, true);
+
+      let sentToWhatsApp = false;
+      if (
+        req.body?.senderData?.chatId &&
+        process.env.GREEN_API_ID_INSTANCE &&
+        process.env.GREEN_API_TOKEN
+      ) {
+        sentToWhatsApp = await sendGreenApiReply(chatId, result.reply);
+      }
+
+      appendLog({
+        source: 'green-api',
+        sender: senderName,
+        command: textBody,
+        matchedCities: result.matchedCityNames,
+        replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+        status: result.status,
+      });
+
+      res.status(200).json({
+        ok: true,
+        sentToWhatsApp,
+        reply: result.reply,
+        status: result.status,
+        logs: store.logs,
+      });
+    } catch (err) {
+      console.error('Green-API webhook error:', err);
+      res.status(500).json({ error: 'Ошибка обработки вебхука Green-API.' });
+    }
+  });
+
+  if (!IS_PROD) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Planner WhatsApp Bot server listening on http://0.0.0.0:${PORT}`);
+    // Trigger initial non-blocking sync from the configured Google Sheet
+    if (store.sheetSync.spreadsheetId) {
+      ensureFreshSheetIfStale(false).catch(() => {});
+    }
+  });
+}
+
+createApp();
