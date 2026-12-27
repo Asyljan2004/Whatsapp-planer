@@ -80,15 +80,43 @@ function loadStore(): PlannerStoreData {
   return defaults;
 }
 
-function saveStore(data: PlannerStoreData): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+let pendingSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function saveStore(data: PlannerStoreData, immediate = false): void {
+  const writeNow = () => {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      const serialized = JSON.stringify(data);
+      if (immediate) {
+        fs.writeFileSync(DATA_FILE, serialized, 'utf-8');
+      } else {
+        void fs.promises.writeFile(DATA_FILE, serialized, 'utf-8').catch((err) => {
+          console.error('Failed to persist planner store:', err);
+        });
+      }
+    } catch (err) {
+      console.error('Failed to persist planner store:', err);
     }
-    fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed to persist planner store:', err);
+  };
+
+  if (immediate) {
+    if (pendingSaveTimer) {
+      clearTimeout(pendingSaveTimer);
+      pendingSaveTimer = null;
+    }
+    writeNow();
+    return;
   }
+
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+  }
+  pendingSaveTimer = setTimeout(() => {
+    pendingSaveTimer = null;
+    writeNow();
+  }, 250);
 }
 
 let store: PlannerStoreData = loadStore();
@@ -196,11 +224,11 @@ async function fetchGoogleSheetsCsv(url: URL): Promise<string> {
   }
 }
 
-const AUTO_SYNC_INTERVAL_MS = 60 * 1000;
+const AUTO_SYNC_INTERVAL_MS = 3 * 60 * 1000;
 const XLSX_CACHE_TTL_MS = AUTO_SYNC_INTERVAL_MS;
-const MAX_WARM_SNAPSHOT_AGE_MS = 5 * 60 * 1000;
-const BACKGROUND_REFRESH_DEBOUNCE_MS = 15 * 1000;
-const MAX_COMMAND_SYNC_WAIT_MS = 3_500;
+const MAX_WARM_SNAPSHOT_AGE_MS = 10 * 60 * 1000;
+const BACKGROUND_REFRESH_DEBOUNCE_MS = 45 * 1000;
+const MAX_COMMAND_SYNC_WAIT_MS = 3_000;
 let xlsxBufferCache: {
   spreadsheetId: string;
   buffer: Buffer;
@@ -428,8 +456,8 @@ async function runCommandWithOptionalDate(command: string, autoRefresh: boolean)
       snapshotAgeMs < MAX_WARM_SNAPSHOT_AGE_MS;
 
     if (hasWarmSnapshot) {
-      // Reply instantaneously from RAM (< 0.3s) and refresh Google Sheets silently in background
-      triggerBackgroundSheetRefresh(false);
+      // Reply instantaneously from RAM and defer background Google Sheets refresh so CPU stays free for sending the reply
+      setTimeout(() => triggerBackgroundSheetRefresh(false), 1500);
     } else {
       // Cold start or stale >5 min: wait up to 3.5s so WhatsApp never hangs
       await Promise.race([
@@ -607,7 +635,7 @@ async function sendWahaOrEvolutionReply(
 
   const payload =
     provider === 'evolution'
-      ? { number: chatId, text, delay: 0 }
+      ? { number: chatId, text, delay: 0, linkPreview: false }
       : { chatId, text, session: targetSession };
 
   const controller = new AbortController();
@@ -679,9 +707,20 @@ function getPublicState(req: express.Request) {
 async function createApp() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Immediately acknowledge non-message Evolution API webhook events without parsing huge JSON payloads
+  app.post('/api/whatsapp/evolution/:event', (req, res, next) => {
+    const ev = String(req.params.event || '').toLowerCase().replace(/_/g, '-');
+    if (ev && ev !== 'messages-upsert') {
+      res.status(200).json({ ok: true, ignored: `evolution-route-${ev}` });
+      return;
+    }
+    next();
+  });
+
   app.use(
     express.json({
-      limit: '512kb',
+      limit: '2mb',
       verify: (req, _res, buf) => {
         (req as RawBodyRequest).rawBody = Buffer.from(buf);
       },
@@ -1229,6 +1268,11 @@ async function createApp() {
         return;
       }
 
+      if (!shouldHandleWhatsAppMessage(parsed.text, false, false)) {
+        res.status(200).json({ ok: true, ignored: 'not-a-command' });
+        return;
+      }
+
       if (parsed.messageId && !webhookDeduplicator.markIfNew(`meta:${parsed.messageId}`)) {
         res.status(200).json({ ok: true, deduplicated: true });
         return;
@@ -1294,13 +1338,16 @@ async function createApp() {
         return;
       }
 
+      const startedAt = Date.now();
       const result = await runCommandWithOptionalDate(parsed.text, true);
+      const genMs = Date.now() - startedAt;
 
       let sentToWhatsApp = false;
       const hasTargetApi =
         parsed.provider === 'evolution'
           ? Boolean(process.env.EVOLUTION_API_URL || process.env.WAHA_API_URL)
           : Boolean(process.env.WAHA_API_URL || process.env.EVOLUTION_API_URL);
+      const sendStartedAt = Date.now();
       if (parsed.chatId && hasTargetApi) {
         sentToWhatsApp = await sendWahaOrEvolutionReply(
           parsed.provider,
@@ -1309,6 +1356,10 @@ async function createApp() {
           parsed.session
         );
       }
+      const sendMs = Date.now() - sendStartedAt;
+      console.log(
+        `[WA] cmd="${parsed.text.slice(0, 40)}" gen=${genMs}ms send=${sendMs}ms sent=${sentToWhatsApp}`
+      );
 
       appendLog({
         source: 'waha-webhook',
@@ -1422,7 +1473,7 @@ async function createApp() {
       }
 
       const isGroup = chatId.endsWith('@g.us');
-      if (isGroup && !shouldHandleWhatsAppMessage(textBody, false, true)) {
+      if (!shouldHandleWhatsAppMessage(textBody, false, isGroup)) {
         res.status(200).json({ ok: true, ignored: 'not-a-command' });
         return;
       }

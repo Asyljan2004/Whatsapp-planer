@@ -333,7 +333,7 @@ export function parsePhoneAutoResponderPayload(
 }
 
 const BOT_COMMAND_PATTERN =
-  /^(\/(данные|города|направление|помощь|сводка|help|start)|(данные|сводка))(\s|$)/i;
+  /^\/(данные|города|направление|помощь|сводка|обновить|refresh|sync|help|start)(\s|$)/i;
 
 export function isExplicitBotCommand(text: string): boolean {
   return BOT_COMMAND_PATTERN.test(text.trim());
@@ -341,24 +341,20 @@ export function isExplicitBotCommand(text: string): boolean {
 
 /**
  * Decides whether the bot should respond to an incoming WhatsApp message.
- * - Prevents infinite self-reply loops when fromMe is true (only responds to explicit /commands).
- * - In group chats (@g.us), only responds to explicit bot commands so normal chat is never spammed.
- * - In direct 1-on-1 chats from another user, responds to any text message.
+ * - Strict command-only mode across ALL chats (both 1-on-1 and groups):
+ *   since the linked WhatsApp account may be an active working dispatcher number,
+ *   the bot stays 100% silent on normal messages and ONLY replies to explicit
+ *   slash commands (/данные, /данные Астана, /города, /помощь, /обновить, etc.).
+ * - Prevents infinite self-reply loops when fromMe is true.
  */
 export function shouldHandleWhatsAppMessage(
   text: string,
-  fromMe: boolean,
-  isGroup: boolean
+  _fromMe: boolean,
+  _isGroup: boolean
 ): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  if (fromMe) {
-    return trimmed.startsWith('/') && isExplicitBotCommand(trimmed);
-  }
-  if (isGroup) {
-    return isExplicitBotCommand(trimmed);
-  }
-  return true;
+  return isExplicitBotCommand(trimmed);
 }
 
 /**

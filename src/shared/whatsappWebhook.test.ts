@@ -116,11 +116,13 @@ test('parseWahaOrEvolutionPayload supports both WAHA and Evolution API group mes
   }
 });
 
-test('shouldHandleWhatsAppMessage prevents group spam and self-reply loops', () => {
+test('shouldHandleWhatsAppMessage stays silent on normal messages in both 1-on-1 and group chats', () => {
   assert.equal(isExplicitBotCommand('/данные Астана'), true);
+  assert.equal(isExplicitBotCommand('/обновить'), true);
   assert.equal(isExplicitBotCommand('Привет всем'), false);
+  assert.equal(isExplicitBotCommand('данные водителя скинь'), false);
 
-  // Group chat: only explicit commands trigger reply
+  // Group chat: only explicit slash commands trigger reply
   assert.equal(shouldHandleWhatsAppMessage('/данные Астана', false, true), true);
   assert.equal(shouldHandleWhatsAppMessage('Фура выехала в Актобе', false, true), false);
 
@@ -128,8 +130,12 @@ test('shouldHandleWhatsAppMessage prevents group spam and self-reply loops', () 
   assert.equal(shouldHandleWhatsAppMessage('HUB Astana\nУк 1 грузится 🟢', true, true), false);
   assert.equal(shouldHandleWhatsAppMessage('/данные', true, true), true);
 
-  // 1-on-1 chat from external user: responds to any message
-  assert.equal(shouldHandleWhatsAppMessage('Астана', false, false), true);
+  // 1-on-1 chat on a working number: stay silent on ordinary conversation, reply ONLY to /commands
+  assert.equal(shouldHandleWhatsAppMessage('Астана', false, false), false);
+  assert.equal(shouldHandleWhatsAppMessage('Сейчас исправлю', false, false), false);
+  assert.equal(shouldHandleWhatsAppMessage('данные скинь', false, false), false);
+  assert.equal(shouldHandleWhatsAppMessage('/данные Астана', false, false), true);
+  assert.equal(shouldHandleWhatsAppMessage('/обновить', false, false), true);
 });
 
 test('isAllowedWahaBaseUrl allows normal URLs and blocks cloud metadata endpoints', () => {
