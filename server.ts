@@ -735,7 +735,7 @@ async function createApp() {
   // Immediately acknowledge non-message Evolution API webhook events without parsing huge JSON payloads
   app.post('/api/whatsapp/evolution/:event', (req, res, next) => {
     const ev = String(req.params.event || '').toLowerCase().replace(/_/g, '-');
-    if (ev && ev !== 'messages-upsert') {
+    if (ev && ev !== 'messages-upsert' && ev !== 'pairing-code') {
       res.status(200).json({ ok: true, ignored: `evolution-route-${ev}` });
       return;
     }
@@ -1409,7 +1409,13 @@ async function createApp() {
   };
 
   app.post('/api/whatsapp/evolution', handleEvolutionOrWahaWebhook);
-  app.post('/api/whatsapp/evolution/:event', handleEvolutionOrWahaWebhook);
+  app.post('/api/whatsapp/evolution/:event', (req, res, next) => {
+    if (req.params.event === 'pairing-code') {
+      next();
+      return;
+    }
+    return handleEvolutionOrWahaWebhook(req, res, next);
+  });
   app.post('/api/whatsapp/waha', handleEvolutionOrWahaWebhook);
 
   // Zero-PC, Zero-VPS Phone AutoResponder Webhook (AutoResponder for WA & WhatsAuto) — 0 ₽ forever, unlimited groups
