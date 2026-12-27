@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import {
   executeBotCommand,
   normalizeToken,
@@ -31,6 +30,7 @@ import {
   verifyMetaSignature,
 } from './src/shared/whatsappWebhook.ts';
 import { DirectWhatsAppManager } from './src/server/directWhatsApp.ts';
+import { renderLiteDashboardHtml } from './src/server/liteDashboard.ts';
 import type {
   BotFormatSettings,
   CityConfig,
@@ -1963,6 +1963,7 @@ async function createApp() {
   });
 
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1970,10 +1971,18 @@ async function createApp() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
-    });
+    const indexPath = path.resolve(distDir, 'index.html');
+    if (fs.existsSync(indexPath)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexPath);
+      });
+    } else {
+      const liteHtml = renderLiteDashboardHtml();
+      app.get('*', (_req, res) => {
+        res.status(200).type('text/html; charset=utf-8').send(liteHtml);
+      });
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
