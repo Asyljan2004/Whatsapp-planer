@@ -30,6 +30,7 @@ import {
   shouldHandleWhatsAppMessage,
   verifyMetaSignature,
 } from './src/shared/whatsappWebhook.ts';
+import { DirectWhatsAppManager } from './src/server/directWhatsApp.ts';
 import type {
   BotFormatSettings,
   CityConfig,
@@ -670,6 +671,27 @@ async function sendGreenApiReply(chatId: string, message: string): Promise<boole
   return res.ok;
 }
 
+const directWhatsApp = new DirectWhatsAppManager({
+  authDir: path.resolve(DATA_DIR, 'wa-auth'),
+  enabled: process.env.WHATSAPP_DIRECT_BAILEYS === 'true',
+  onCommand: async (ctx) => {
+    const result = await runCommandWithOptionalDate(ctx.text, true);
+    appendLog({
+      source: 'waha-webhook',
+      sender: ctx.isGroup ? `${ctx.senderName} (группа)` : ctx.senderName,
+      command: ctx.text,
+      matchedCities: result.matchedCityNames,
+      replyPreview: result.reply.replace(/\n+/g, ' · ').slice(0, 120),
+      status: result.status,
+    });
+    return {
+      reply: result.reply,
+      matchedCityNames: result.matchedCityNames,
+      status: result.status,
+    };
+  },
+});
+
 function getPublicState(req: express.Request) {
   const proto = req.header('x-forwarded-proto') || req.protocol || 'http';
   const host = req.header('x-forwarded-host') || req.get('host') || `localhost:${PORT}`;
@@ -683,10 +705,12 @@ function getPublicState(req: express.Request) {
     logs: store.logs,
     webhookInfo: {
       appUrl,
-      evolutionConfigured: Boolean(
-        process.env.EVOLUTION_API_URL &&
-          isAllowedWahaBaseUrl(process.env.EVOLUTION_API_URL)
-      ),
+      evolutionConfigured:
+        directWhatsApp.isEnabled() ||
+        Boolean(
+          process.env.EVOLUTION_API_URL &&
+            isAllowedWahaBaseUrl(process.env.EVOLUTION_API_URL)
+        ),
       metaConfigured: Boolean(
         process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
       ),
@@ -1711,6 +1735,27 @@ async function createApp() {
       return;
     }
 
+    if (directWhatsApp.isEnabled()) {
+      try {
+        const directRes = await directWhatsApp.requestPairingCode(digits);
+        res.json({
+          ok: true,
+          connected: directRes.connected,
+          pairingCode: directRes.pairingCode,
+          phone: digits,
+          instance: 'direct',
+        });
+      } catch (err) {
+        res.status(502).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Не удалось получить 8-значный код WhatsApp. Повторите через 3 секунды.',
+        });
+      }
+      return;
+    }
+
     const rawBaseUrl = process.env.EVOLUTION_API_URL?.trim();
     const baseUrl = rawBaseUrl ? isAllowedWahaBaseUrl(rawBaseUrl) : null;
     if (!baseUrl) {
@@ -1854,8 +1899,21 @@ async function createApp() {
     }
   });
 
-  // Check Evolution API WhatsApp connection status
+  // Check WhatsApp connection status (direct Baileys or external Evolution API)
   app.get('/api/whatsapp/evolution/status', async (_req, res) => {
+    if (directWhatsApp.isEnabled()) {
+      const st = directWhatsApp.getStatus();
+      res.json({
+        configured: true,
+        connected: st.connected,
+        state: st.state,
+        phone: st.phone,
+        instance: 'direct',
+        mode: st.mode,
+      });
+      return;
+    }
+
     const rawBaseUrl = process.env.EVOLUTION_API_URL?.trim();
     const baseUrl = rawBaseUrl ? isAllowedWahaBaseUrl(rawBaseUrl) : null;
     const instanceName = process.env.EVOLUTION_INSTANCE?.trim() || 'planner';
@@ -1920,11 +1978,15 @@ async function createApp() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Planner WhatsApp Bot server listening on http://0.0.0.0:${PORT}`);
+    // Auto-reconnect saved direct WhatsApp session (0% CPU until paired)
+    if (directWhatsApp.isEnabled()) {
+      directWhatsApp.autoStartIfPaired().catch(() => {});
+    }
     // Trigger initial non-blocking sync from the configured Google Sheet
     if (store.sheetSync.spreadsheetId) {
       ensureFreshSheetIfStale(true).catch(() => {});
     }
-    // Automatically refresh Google Sheet planner every 5 minutes in the background
+    // Automatically refresh Google Sheet planner every 3 minutes in the background
     setInterval(() => {
       if (store.sheetSync.spreadsheetId) {
         ensureFreshSheetIfStale(true).catch(() => {});
