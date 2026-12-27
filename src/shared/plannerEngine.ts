@@ -43,30 +43,30 @@ export function formatRouteLine(
   const parts: string[] = [];
 
   if (row.loadingCount > 0) {
-    const emoji = settings.loadingEmoji ? ` ${settings.loadingEmoji}` : '';
-    parts.push(`${row.loadingCount} грузится${emoji}`);
+    const prefix = settings.loadingEmoji ? `${settings.loadingEmoji} ` : '';
+    parts.push(`${prefix}${row.loadingCount} на погрузке`);
   }
 
   if (row.waitingCount > 0) {
-    const emoji = settings.waitingEmoji ? ` ${settings.waitingEmoji}` : '';
-    parts.push(`${row.waitingCount} ожидают погрузку${emoji}`);
+    const prefix = settings.waitingEmoji ? `${settings.waitingEmoji} ` : '';
+    parts.push(`${prefix}${row.waitingCount} ожидают погрузку`);
   }
 
   if (row.unloadingCount > 0) {
     const onlyUnloading = row.loadingCount === 0 && row.waitingCount === 0;
     const unloadingIcon = settings.unloadingEmoji
-      ? ` ${settings.unloadingEmoji}`
+      ? `${settings.unloadingEmoji} `
       : onlyUnloading && settings.showUnloadingEmojiWhenOnlyUnloading && settings.waitingEmoji
-        ? ` ${settings.waitingEmoji}`
+        ? `${settings.waitingEmoji} `
         : '';
-    parts.push(`${row.unloadingCount} на выгрузке${unloadingIcon}`);
+    parts.push(`${unloadingIcon}${row.unloadingCount} на выгрузке`);
   }
 
   const plannedCount = row.plannedCount ?? 0;
   if (settings.includePlannedInReply && plannedCount > 0) {
     const emoji = settings.plannedEmoji ?? '⚪';
-    const plannedIcon = emoji ? ` ${emoji}` : '';
-    parts.push(`${plannedCount} запланировано${plannedIcon}`);
+    const prefix = emoji ? `${emoji} ` : '';
+    parts.push(`${prefix}${plannedCount} запланировано`);
   }
 
   if (parts.length === 0) {

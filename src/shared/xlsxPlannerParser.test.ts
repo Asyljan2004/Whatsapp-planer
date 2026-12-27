@@ -360,7 +360,7 @@ test('parses today + tomorrow only, excludes tomorrow planned before 23:59, and 
   );
   assert.equal(
     replyBefore.reply,
-    'HUB Astana\nАлматы 1 грузится 🟢 1 ожидают погрузку 🔵 1 запланировано ⚪'
+    'HUB Astana\nАлматы 🟢 1 на погрузке 🔵 1 ожидают погрузку ⚪ 1 запланировано'
   );
 
   // At 00:05 on 26.12.2026 KZ time (< 08:00 KZ), 251226 STILL has row 4 (planned, not green) -> 251226 stays active!
