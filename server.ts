@@ -196,8 +196,11 @@ async function fetchGoogleSheetsCsv(url: URL): Promise<string> {
   }
 }
 
-const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const AUTO_SYNC_INTERVAL_MS = 60 * 1000;
 const XLSX_CACHE_TTL_MS = AUTO_SYNC_INTERVAL_MS;
+const MAX_WARM_SNAPSHOT_AGE_MS = 5 * 60 * 1000;
+const BACKGROUND_REFRESH_DEBOUNCE_MS = 15 * 1000;
+const MAX_COMMAND_SYNC_WAIT_MS = 3_500;
 let xlsxBufferCache: {
   spreadsheetId: string;
   buffer: Buffer;
@@ -393,18 +396,56 @@ async function ensureFreshSheetIfStale(force = false): Promise<void> {
   await activeSyncPromise;
 }
 
+function triggerBackgroundSheetRefresh(force = false): void {
+  if (!store.sheetSync.spreadsheetId || activeSyncPromise) return;
+  const lastSyncMs = store.sheetSync.lastSyncedAt
+    ? Date.parse(store.sheetSync.lastSyncedAt)
+    : 0;
+  if (!force && lastSyncMs && Date.now() - lastSyncMs < BACKGROUND_REFRESH_DEBOUNCE_MS) {
+    return;
+  }
+  void ensureFreshSheetIfStale(true);
+}
+
 async function runCommandWithOptionalDate(command: string, autoRefresh: boolean) {
-  if (autoRefresh) {
-    // Always fetch live data from Google Sheets right before answering a WhatsApp command
+  let effectiveCommand = command.trim();
+  const explicitRefreshMatch = effectiveCommand.match(
+    /^\/?(обновить|refresh|sync)(?:\s+(.*))?$/i
+  );
+
+  if (explicitRefreshMatch) {
     await ensureFreshSheetIfStale(true);
-  } else {
-    // Keep simulator aligned with the 5-minute auto-sync schedule
-    await ensureFreshSheetIfStale(false);
+    const rest = (explicitRefreshMatch[2] || '').trim();
+    effectiveCommand = rest ? `/данные ${rest}` : '/данные';
+  } else if (autoRefresh && store.sheetSync.spreadsheetId) {
+    const lastSyncMs = store.sheetSync.lastSyncedAt
+      ? Date.parse(store.sheetSync.lastSyncedAt)
+      : 0;
+    const snapshotAgeMs = lastSyncMs ? Date.now() - lastSyncMs : Infinity;
+    const hasWarmSnapshot =
+      Boolean(lastSyncMs) &&
+      store.rows.length > 0 &&
+      snapshotAgeMs < MAX_WARM_SNAPSHOT_AGE_MS;
+
+    if (hasWarmSnapshot) {
+      // Reply instantaneously from RAM (< 0.3s) and refresh Google Sheets silently in background
+      triggerBackgroundSheetRefresh(false);
+    } else {
+      // Cold start or stale >5 min: wait up to 3.5s so WhatsApp never hangs
+      await Promise.race([
+        ensureFreshSheetIfStale(true),
+        new Promise<void>((resolve) =>
+          setTimeout(resolve, MAX_COMMAND_SYNC_WAIT_MS)
+        ),
+      ]);
+    }
+  } else if (!autoRefresh && store.sheetSync.spreadsheetId) {
+    triggerBackgroundSheetRefresh(false);
   }
 
   // Optional "сегодня" / "завтра" modifier inside WhatsApp commands (only today & tomorrow allowed)
-  const tomorrowMatch = command.match(/(?:^|\s)(завтра)(?=$|\s|,)/i);
-  const todayMatch = command.match(/(?:^|\s)(сегодня)(?=$|\s|,)/i);
+  const tomorrowMatch = effectiveCommand.match(/(?:^|\s)(завтра)(?=$|\s|,)/i);
+  const todayMatch = effectiveCommand.match(/(?:^|\s)(сегодня)(?=$|\s|,)/i);
   const requestedScope: DateScopeMode | null = tomorrowMatch
     ? 'tomorrow'
     : todayMatch
@@ -412,7 +453,7 @@ async function runCommandWithOptionalDate(command: string, autoRefresh: boolean)
       : null;
 
   if (requestedScope && store.sheetSync.spreadsheetId) {
-    const cleanCommand = command
+    const cleanCommand = effectiveCommand
       .replace(/(?:^|\s)(завтра|сегодня)(?=$|\s|,)/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -460,7 +501,12 @@ async function runCommandWithOptionalDate(command: string, autoRefresh: boolean)
     }
   }
 
-  return executeBotCommand(command, store.rows, store.cities, store.settings);
+  return executeBotCommand(
+    effectiveCommand,
+    store.rows,
+    store.cities,
+    store.settings
+  );
 }
 
 interface RawBodyRequest extends express.Request {
@@ -561,7 +607,7 @@ async function sendWahaOrEvolutionReply(
 
   const payload =
     provider === 'evolution'
-      ? { number: chatId, text, delay: 400 }
+      ? { number: chatId, text, delay: 0 }
       : { chatId, text, session: targetSession };
 
   const controller = new AbortController();
@@ -643,10 +689,19 @@ async function createApp() {
   );
   app.use(express.urlencoded({ extended: false, limit: '256kb' }));
 
-  // Full state endpoint (syncs on boot, after 23:59 KZ rollover, or if >5 min stale)
+  // Full state endpoint: responds immediately from RAM if synced, refreshing in background
   app.get('/api/state', async (req, res) => {
     if (store.sheetSync.spreadsheetId) {
-      await ensureFreshSheetIfStale(false);
+      if (!store.sheetSync.lastSyncedAt) {
+        await Promise.race([
+          ensureFreshSheetIfStale(false),
+          new Promise<void>((resolve) =>
+            setTimeout(resolve, MAX_COMMAND_SYNC_WAIT_MS)
+          ),
+        ]);
+      } else {
+        triggerBackgroundSheetRefresh(false);
+      }
     }
     res.json(getPublicState(req));
   });
